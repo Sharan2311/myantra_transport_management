@@ -12844,6 +12844,7 @@ function PumpRow({p, paid, onPayAll}) {
 // ─── DIESEL ALERT BANNER ──────────────────────────────────────────────────────
 function DieselAlertBanner({ alerts, trips, indents, user, onLink, onDismiss, onDelete, viewOnly=false }) {
   const [expandedId, setExpandedId] = useState(null);
+  const [listOpen, setListOpen] = useState(false);   // the whole alert list stays folded until the header is tapped
   const [linkTripId,  setLinkTripId]  = useState("");
   const [dismissReason, setDismissReason] = useState("");
   const [lrSearch, setLrSearch] = useState("");
@@ -12859,17 +12860,18 @@ function DieselAlertBanner({ alerts, trips, indents, user, onLink, onDismiss, on
 
   return (
     <div style={{display:"flex",flexDirection:"column",gap:8}}>
-      <div style={{background:C.red+"11",border:`2px solid ${C.red}55`,borderRadius:12,padding:"12px 14px"}}>
+      <div onClick={()=>setListOpen(o=>!o)} style={{background:C.red+"11",border:`2px solid ${C.red}55`,borderRadius:12,padding:"12px 14px",cursor:"pointer"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:8}}>
           <div>
             <div style={{color:C.red,fontWeight:800,fontSize:14,marginBottom:2}}>
               🚨 {alerts.length} Diesel Alert{alerts.length>1?"s":""} Require Action
             </div>
             <div style={{color:C.muted,fontSize:12}}>
-              Tap each alert to link to a trip or dismiss with reason
+              {listOpen ? "Tap each alert to link to a trip or dismiss with reason" : "Tap to view the alerts"}
             </div>
           </div>
-          <Btn onClick={()=>{
+          <div style={{display:"flex",alignItems:"center",gap:10}}>
+          <Btn onClick={(ev)=>{ if(ev&&ev.stopPropagation) ev.stopPropagation();
             const lines = alerts.map(a => {
               const type = a.truckMismatch ? "Truck Mismatch" : a.amountMismatch ? "Amount Mismatch" : "No Trip";
               const amtInfo = a.amountMismatch ? ` (Pump ₹${a.pumpTotal} ≠ Est ₹${a.estDiesel})` : "";
@@ -12878,10 +12880,12 @@ function DieselAlertBanner({ alerts, trips, indents, user, onLink, onDismiss, on
             const msg = `🚨 DIESEL ALERTS — ${new Date().toLocaleDateString("en-IN")}\n\n${lines}\n\nPlease resolve with employees.`;
             window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, "_blank");
           }} sm outline color={C.red}>📱 All</Btn>
+          <div style={{color:C.red,fontSize:18,fontWeight:700,lineHeight:1}}>{listOpen ? "▲" : "▼"}</div>
+          </div>
         </div>
       </div>
 
-      {alerts.map(alert => (
+      {listOpen && alerts.map(alert => (
         <div key={alert.id} style={{background:C.card,borderRadius:12,overflow:"hidden",
           border:`2px solid ${C.red}44`}}>
           {/* Alert header */}
@@ -18038,6 +18042,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
 
   // ── Diesel Request state ──────────────────────────────────────────────────
   const [staleAlertsOpen, setStaleAlertsOpen] = useState(false);
+  const [staleReqOpen, setStaleReqOpen] = useState(false);   // "Not attached to LR" list: folded until tapped
   const [drSheet,        setDrSheet]        = useState(false);
   const [drTruckNo,      setDrTruckNo]      = useState("");
   const [drBusy,         setDrBusy]         = useState(false);
@@ -19147,17 +19152,18 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
         if(!myStale.length) return null;
         return (
           <div style={{background:"#fef2f2",border:"2px solid #dc2626",borderRadius:12,overflow:"hidden"}}>
-            <div style={{padding:"10px 14px",background:"#dc262611",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <div onClick={()=>setStaleReqOpen(o=>!o)} style={{padding:"10px 14px",background:"#dc262611",display:"flex",justifyContent:"space-between",alignItems:"center",cursor:"pointer"}}>
               <div>
                 <div style={{color:"#dc2626",fontWeight:800,fontSize:13}}>
                   🚨 {myStale.length} Diesel Request{myStale.length>1?"s":""} Not Attached to LR (2+ days)
                 </div>
                 <div style={{color:"#991b1b",fontSize:11,marginTop:2}}>
-                  These requests are pending/confirmed but never got linked to a trip
+                  {staleReqOpen ? "These requests are pending/confirmed but never got linked to a trip" : "Tap to view the requests"}
                 </div>
               </div>
+              <div style={{color:"#dc2626",fontSize:18,fontWeight:700,lineHeight:1}}>{staleReqOpen ? "▲" : "▼"}</div>
             </div>
-            <div style={{padding:"8px 14px 12px",display:"flex",flexDirection:"column",gap:6}}>
+            {staleReqOpen && <div style={{padding:"8px 14px 12px",display:"flex",flexDirection:"column",gap:6}}>
               {myStale.map(r=>{
                 const reqDate = r.date || (r.createdAt ? (()=>{
                   const m = (r.createdAt||"").match(/(\d{2})\/(\d{2})\/(\d{2})/);
@@ -19190,7 +19196,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                   </div>
                 );
               })}
-            </div>
+            </div>}
           </div>
         );
       })()}
