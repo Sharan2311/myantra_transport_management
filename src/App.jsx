@@ -4,6 +4,7 @@ import { shareFile } from "./share_file.js";
 import { groupRequestsByDay, hasBill } from "./diesel_by_day.js";
 import { matchBatch, confirmUpdate, attachUpdate, pumpNameMatches, dieselOf, deleteBlockReason, defaultRequestPick, withCorrectedAmount, groupBillsByVehicle, groupCandidates, groupCheck, groupable, knownTruck, truckSuggestions, withCorrectedVehicle, editNote } from "./bill_match.js";
 import { retryNet, bytesToBase64, settleAfterNetFail } from "./net_retry.js";
+import { startDiag, deviceInfo } from "./form_diag.js";
 import { receiptClashes, receiptLabel } from "./bill_identity.js";
 import { lastEmployeeForVehicle } from "./emp_history.js";
 import { confirmedBlock, sameFormAlready } from "./diesel_create_guard.js";
@@ -2261,9 +2262,13 @@ function AppMain() {
   const [navTarget, setNavTarget] = useState(null);
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState("");
+  const logRef = useRef(null);
   // Any DB save that fails anywhere (saveFail) or a vehicle save that had to keep another device's entries (db.js) shows up in the banner.
   useEffect(()=>{
-    const failed = (e) => setSaveErr(`NOT SAVED — ${e.detail?.label||"save"}: ${e.detail?.message||"unknown error"}. Do not rely on this entry: reload and check it.`);
+    const failed = (e) => {
+      setSaveErr(`NOT SAVED — ${e.detail?.label||"save"}: ${e.detail?.message||"unknown error"}. Do not rely on this entry: reload and check it.`);
+      try { startDiag(`Save: ${e.detail?.label||"save"}`, logRef.current).failed(e.detail?.message||"unknown error"); } catch(_) {}   // every failed save is also written to the activity log with the phone/network
+    };
     const notice = (e) => setSaveErr(`ℹ ${e.detail?.message||""}`);
     window.addEventListener("mye-save-failed", failed); window.addEventListener("mye-save-notice", notice);
     return ()=>{ window.removeEventListener("mye-save-failed", failed); window.removeEventListener("mye-save-notice", notice); };
@@ -2378,6 +2383,7 @@ function AppMain() {
     setActivity(p => [e, ...(p||[]).slice(0,199)]);
     try { await DB.logActivity(e); } catch(err) { console.warn("Activity log failed", err); }
   };
+  logRef.current = log;
 
   // ── DB-backed setters ────────────────────────────────────────────────────
   const dbSetTrips = (updater) => {
@@ -18035,6 +18041,8 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
   const [drSheet,        setDrSheet]        = useState(false);
   const [drTruckNo,      setDrTruckNo]      = useState("");
   const [drBusy,         setDrBusy]         = useState(false);
+  const drOpenAt = useRef(Date.now()), drReadyMs = useRef(null);   // how long the diesel form took to become usable (diagnostics)
+  useEffect(()=>{ if(dieselRequestsReady && drReadyMs.current==null) drReadyMs.current = Date.now()-drOpenAt.current; },[dieselRequestsReady]);
   const [drAmount,       setDrAmount]       = useState("");
   const [drDieselAmt,    setDrDieselAmt]    = useState(""); // diesel component
   const [drCashAmt,      setDrCashAmt]      = useState(""); // cash component
@@ -19938,21 +19946,23 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
         };
 
         const createRequest = async () => {
-          if (!drTruckNo.trim() || drTruckNo.trim().length < 6) { alert("Enter complete truck number (min 6 characters)"); return; }
-          if (!dieselRequestsReady) { alert("Still loading existing indent numbers — please wait a moment and try again."); return; }
+          const _dg = startDiag("Diesel request", log);   // records time taken / why it did not go through, with the phone and network
+          const _stop = (msg, shown) => { _dg.blocked(msg); alert(shown||msg); };
+          if (!drTruckNo.trim() || drTruckNo.trim().length < 6) { _stop("Enter complete truck number (min 6 characters)"); return; }
+          if (!dieselRequestsReady) { _stop("Existing indents still loading (form not ready)", "Still loading existing indent numbers — please wait a moment and try again."); return; }
           const dieselComp = +drDieselAmt || 0;
           const cashComp   = +drCashAmt   || 0;
           const totalAmt   = dieselComp + cashComp;
-          if (dieselComp <= 0) { alert("Diesel amount is required and must be greater than ₹0"); return; }
-          if (drCashAmt === "") { alert("Cash amount is required — enter 0 if no cash is being given"); return; }
-          if (!drPumpId)       { alert("Select a Petrol Pump — it is mandatory for diesel requests"); return; }
+          if (dieselComp <= 0) { _stop("Diesel amount is required and must be greater than ₹0"); return; }
+          if (drCashAmt === "") { _stop("Cash amount is required — enter 0 if no cash is being given"); return; }
+          if (!drPumpId)       { _stop("Select a Petrol Pump — it is mandatory for diesel requests"); return; }
           // A confirmed request (diesel already issued, no LR yet) blocks a new one for this vehicle.
           const _blk = confirmedBlock(dieselRequests, drTruckNo);
-          if (_blk) { alert(`${_blk.message}\n\n(Existing confirmed request: Indent #${_blk.indentNo} · ${drTruckNo.trim().toUpperCase()})`); return; }
+          if (_blk) { _stop(`Blocked: confirmed Indent #${_blk.indentNo} exists for ${drTruckNo.trim().toUpperCase()}`, `${_blk.message}\n\n(Existing confirmed request: Indent #${_blk.indentNo} · ${drTruckNo.trim().toUpperCase()})`); return; }
           // Same form filled again (e.g. after a refresh): ask before making a second identical request.
           const _same = sameFormAlready(dieselRequests, {truckNo:drTruckNo, pumpId:drPumpId, date:today(), dieselAmount:dieselComp, cashAmount:cashComp});
-          if (_same && !window.confirm(`An open request with the same vehicle, pump and amounts already exists (Indent #${_same.indentNo}).\n\nCreate another one anyway?`)) return;
-          if (_drInFlight) return;            // second click while the first is still saving
+          if (_same && !window.confirm(`An open request with the same vehicle, pump and amounts already exists (Indent #${_same.indentNo}).\n\nCreate another one anyway?`)) { _dg.blocked(`Same request already exists (Indent #${_same.indentNo}); user chose not to create another`); return; }
+          if (_drInFlight) { _dg.blocked("Second tap while the first save was still running"); return; }            // second click while the first is still saving
           _drInFlight = true; setDrBusy(true);
           try {
           const pin = genUniquePinForTruck(drTruckNo);
@@ -19975,10 +19985,12 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
           // starting guess; the DB is the actual source of truth on conflict.
           const result = await DB.createDieselRequestSafe(buildRecord, nextNo);
           if(!result.success) {
+            _dg.failed(result.error || "unknown error");
             alert(result.error && result.error.startsWith("Either delete existing confirmed") ? result.error : "Could not create diesel request: " + result.error);
             return;
           }
           _drFormId = null;                   // saved — the next filled form gets its own id
+          _dg.done(`Indent #${result.record.indentNo}${result.attempts>1?` · ${result.attempts} tries`:""}${result.alreadySaved?" · already saved":""} · form ready ${drReadyMs.current==null?"?":drReadyMs.current+" ms after opening"}`);
           const req = result.record;
           setDieselRequests(p=>(p||[]).some(x=>x.id===req.id) ? p : [req,...(p||[])]);
           // Auto-create vehicle if truck is new (truckNo only, no phone required here)
@@ -19995,7 +20007,8 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
           log("DIESEL REQUEST",`Indent #${req.indentNo} · ${req.truckNo} · ₹${req.amount} (⛽₹${dieselComp} 💵₹${cashComp})`);
           setDrPinDisplay(pin); setDrLastIndentNo(req.indentNo);
           setDrTruckNo(""); setDrAmount(""); setDrDieselAmt(""); setDrCashAmt(""); setDrPumpId("");
-          } finally { _drInFlight = false; setDrBusy(false); }
+          } catch(_e) { _dg.failed("Error in the app: "+(_e&&_e.message||_e)); throw _e; }
+          finally { _drInFlight = false; setDrBusy(false); }
         };
 
         return (
@@ -29185,9 +29198,11 @@ function RequestPaymentSheet({trip, vehicles, setVehicles, employees, paymentReq
   const hasPending = !isEditing && !pendingCancelled && (paymentRequests||[]).some(r=>r.tripId===t.id&&r.status==="pending");
 
   const save = () => {
+    const _dg = startDiag("Driver pay request", log);
+    const _stop = (msg, shown) => { _dg.blocked(msg); alert(shown||msg); };
     const effectiveAccId = (!showOther && recipType==="vehicle_owner") ? (accId||primaryOwnerAcc) : accId;
-    if(!effectiveAccId)              { alert("Select an account."); return; }
-    if(!amount||+amount<=0) { alert("Enter amount."); return; }
+    if(!effectiveAccId)              { _stop("Select an account."); return; }
+    if(!amount||+amount<=0) { _stop("Enter amount."); return; }
 
     // Resolve the account — when primary is shown (not showOther), use the displayed primary
     const resolvedAccId = (!showOther && recipType==="vehicle_owner" && !accId) ? primaryOwnerAcc : accId;
@@ -29195,7 +29210,7 @@ function RequestPaymentSheet({trip, vehicles, setVehicles, employees, paymentReq
     let finalAcc = resolvedSelAcc || selAcc;
     if(resolvedAccId==="new" || accId==="new") {
       if(!newAcc.name||!newAcc.accountNo||!newAcc.ifsc) {
-        alert("Fill all account fields: Name, Account No, IFSC."); return;
+        _stop("Fill all account fields: Name, Account No, IFSC."); return;
       }
       const newId = "ACC"+uid();
       finalAcc = {...newAcc, id:newId, isPrimary:false};
@@ -29220,7 +29235,7 @@ function RequestPaymentSheet({trip, vehicles, setVehicles, employees, paymentReq
           return {...v, ...updPrimary, accounts: updAccounts};
         }));
       } else if(recipType==="employee") {
-        if(!newAccEmpId) { alert("Select which employee this account belongs to."); return; }
+        if(!newAccEmpId) { _stop("Select which employee this account belongs to."); return; }
         // Save to employee — need setEmployees prop, so save via DB directly and update
         const targetEmp = (employees||[]).find(e=>e.id===newAccEmpId);
         if(targetEmp) {
@@ -29232,7 +29247,7 @@ function RequestPaymentSheet({trip, vehicles, setVehicles, employees, paymentReq
         }
       }
     }
-    if(!finalAcc) { alert("Could not find selected account."); return; }
+    if(!finalAcc) { _stop("Could not find selected account."); return; }
 
     // ── Only one PENDING request per LR at a time ──────────────────────────
     // A trip can legitimately get a second request later (e.g. partial payment
@@ -29240,6 +29255,7 @@ function RequestPaymentSheet({trip, vehicles, setVehicles, employees, paymentReq
     if(!isEditing) {
       const existingPending = (paymentRequests||[]).find(r=>r.lrNo===t.lrNo && r.status==="pending");
       if(existingPending) {
+        _dg.blocked(`Pending request already exists for LR ${t.lrNo}`);
         alert(`⚠ A payment request for LR ${t.lrNo} is already pending (₹${Number(existingPending.amount).toLocaleString("en-IN")}, requested by ${existingPending.createdBy||"—"}).\n\nMark that one done first, or edit it, before creating a new one.`);
         return;
       }
@@ -29269,7 +29285,7 @@ function RequestPaymentSheet({trip, vehicles, setVehicles, employees, paymentReq
     };
     if(isEditing) {
       setPaymentRequests(prev=>(prev||[]).map(r=>r.id===pr.id?pr:r));
-      DB.savePaymentRequest(pr).catch(saveFail("savePaymentRequest:"));
+      DB.savePaymentRequest(pr).then(()=>_dg.done("edited LR "+t.lrNo)).catch(e=>{ _dg.failed("edit: "+(e&&e.message||e)); saveFail("savePaymentRequest:")(e); });
       log("PAY REQUEST EDITED",`LR:${t.lrNo} ${recipientName} ₹${Number(amount).toLocaleString("en-IN")}`);
       setSubmitted(true);
     } else {
@@ -29279,12 +29295,14 @@ function RequestPaymentSheet({trip, vehicles, setVehicles, employees, paymentReq
       // these calls will be rejected even though the earlier client-side check
       // passed for both. Don't optimistically show success until this confirms.
       DB.savePaymentRequest(pr).then(() => {
+        _dg.done("LR "+t.lrNo);
         if(includePouch && _canIncludePouch && typeof onReleasePouch==="function") onReleasePouch(t);
         setPaymentRequests(prev=>[pr,...(prev||[])]);
         log("PAY REQUEST",`LR:${t.lrNo} ${recipientName} ₹${Number(amount).toLocaleString("en-IN")}`);
         setSubmitted(true);
       }).catch(e => {
         console.error("savePaymentRequest:", e);
+        _dg.failed(e&&e.message||e);
         if(String(e.message||"").toLowerCase().includes("duplicate") || String(e.message||"").toLowerCase().includes("unique")) {
           alert(`⚠ A payment request for LR ${t.lrNo} was just created (possibly by someone else at the same moment).\n\nPlease close this and check the Requests list.`);
         } else {
