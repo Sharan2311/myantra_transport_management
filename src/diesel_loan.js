@@ -24,7 +24,9 @@ export function applyRequestToLoan(vehicle, req, { amount, by, at, date }) {
   // type "given": the loan screens show only "given" as a loan taken (any other type is shown as a Recovery), and the
   // loan screens show `ref` as the reason, so the extra-diesel message goes there.
   const why = `${LOAN_NOTE} ${String(req.truckNo || "").toUpperCase()} — Indent #${req.indentNo}`;
-  const txn = { id, type: "given", date, amount: amt, lrNo: "", ref: why,
+  // when it was added: kept from the first save (this entry is re-saved with the same id), so the time never moves
+  const stampIt = old && old.addedAt ? { addedAt: old.addedAt, addedBy: old.addedBy } : { addedAt: new Date().toISOString(), addedBy: by };
+  const txn = { ...stampIt, id, type: "given", date, amount: amt, lrNo: "", ref: why,
     note: `${why}. Added to loan by ${by}.` };
   const newVehicle = { ...vehicle,
     loan: (vehicle.loan || 0) + amt - (old ? old.amount || 0 : 0),
