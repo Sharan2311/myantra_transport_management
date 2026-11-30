@@ -68,7 +68,7 @@ test("the loan entry is a GIVEN loan (not shown as a recovery) and its reason is
 test("the loan entry records when it was added, and re-saving keeps the first time", () => {
   const first = applyRequestToLoan(VEH, REQ, A);
   assert.ok(first.txn.addedAt && !isNaN(new Date(first.txn.addedAt)));
-  const again = applyRequestToLoan(first.newVehicle, REQ, A);
+  const again = applyRequestToLoan(first.vehicle, { ...REQ }, A);
   assert.equal(again.txn.addedAt, first.txn.addedAt);
 });
 let ok = 0;
