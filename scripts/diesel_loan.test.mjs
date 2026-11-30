@@ -65,6 +65,12 @@ test("the loan entry is a GIVEN loan (not shown as a recovery) and its reason is
   assert.equal(t.type, "given"); assert.ok(t.ref.startsWith(LOAN_NOTE)); assert.ok(t.ref.includes("TS08UF0786") && t.ref.includes("2148"));
   assert.equal(t.amount, 15000);
 });
+test("the loan entry records when it was added, and re-saving keeps the first time", () => {
+  const first = applyRequestToLoan(VEH, REQ, A);
+  assert.ok(first.txn.addedAt && !isNaN(new Date(first.txn.addedAt)));
+  const again = applyRequestToLoan(first.newVehicle, REQ, A);
+  assert.equal(again.txn.addedAt, first.txn.addedAt);
+});
 let ok = 0;
 for (const [n, f] of tests) { try { await f(); console.log("ok -", n); ok++; } catch (e) { console.log("not ok -", n, e.message); process.exitCode = 1; } }
 console.log(ok + " tests passed");

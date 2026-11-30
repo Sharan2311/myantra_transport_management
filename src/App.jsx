@@ -5,6 +5,7 @@ import { groupRequestsByDay, hasBill } from "./diesel_by_day.js";
 import { matchBatch, confirmUpdate, attachUpdate, pumpNameMatches, dieselOf, deleteBlockReason, defaultRequestPick, withCorrectedAmount, groupBillsByVehicle, groupCandidates, groupCheck, groupable, knownTruck, truckSuggestions, withCorrectedVehicle, editNote } from "./bill_match.js";
 import { retryNet, bytesToBase64, settleAfterNetFail } from "./net_retry.js";
 import { startDiag, deviceInfo } from "./form_diag.js";
+import { stamp, addedLabel } from "./txn_stamp.js";
 import { receiptClashes, receiptLabel } from "./bill_identity.js";
 import { lastEmployeeForVehicle } from "./emp_history.js";
 import { confirmedBlock, sameFormAlready } from "./diesel_create_guard.js";
@@ -446,7 +447,7 @@ const syncTripRecoveryToVehicle = (veh, trip) => {
       upd = {...upd, loanTxns:[keep, ...(upd.loanTxns||[]).filter(tx=>!matchIds.has(tx.id))],
         loanRecovered:Math.max(0,(upd.loanRecovered||0)+diff)};
     } else {
-      const txn = {id:uid(), type:"recovery", date, amount:newLR, lrNo, tripId, note:"Synced from trip"};
+      const txn = {...stamp(()=>user), id:uid(), type:"recovery", date, amount:newLR, lrNo, tripId, note:"Synced from trip"};
       upd = {...upd, loanRecovered:(upd.loanRecovered||0)+newLR, loanTxns:[...(upd.loanTxns||[]),txn]};
     }
   }
@@ -468,7 +469,7 @@ const syncTripRecoveryToVehicle = (veh, trip) => {
       upd = {...upd, shortageTxns:[keep, ...(upd.shortageTxns||[]).filter(tx=>!matchIds.has(tx.id))],
         shortageRecovered:Math.max(0,(upd.shortageRecovered||0)+diff)};
     } else {
-      const txn = {id:uid(), type:"recovery", date, qty:0, amount:newSR, lrNo, tripId, note:"Synced from trip"};
+      const txn = {...stamp(()=>user), id:uid(), type:"recovery", date, qty:0, amount:newSR, lrNo, tripId, note:"Synced from trip"};
       upd = {...upd, shortageRecovered:(upd.shortageRecovered||0)+newSR, shortageTxns:[...(upd.shortageTxns||[]),txn]};
     }
   }
@@ -2821,7 +2822,7 @@ function AppMain() {
         if(!emp) return; // employee record no longer exists — leave the item open for manual handling
         const amt = ai.amount||0;
         const loanTxn = {
-          id: uid(), type:"loan", date:today(),
+          ...stamp(()=>user), id: uid(), type:"loan", date:today(),
           amount: amt, lrNo:"",
           note: `Diesel indent #${req.indentNo} (${req.truckNo}) — no LR attached for 7+ days. Auto-added as loan.`,
         };
@@ -9062,7 +9063,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
         const tn = (t.truckNo||"").toUpperCase().trim();
         const veh = (vehicles||[]).find(v=>v.truckNo===tn);
         if(veh) {
-          const loanTxn = { id:uid(), type:"loan", date:t.date||today(), amount:overpaid,
+          const loanTxn = { ...stamp(()=>user), id:uid(), type:"loan", date:t.date||today(), amount:overpaid,
             lrNo:t.lrNo, note:`Excess advance on LR ${t.lrNo} — ₹${overpaid.toLocaleString("en-IN")}` };
           setVehicles(prev=>prev.map(v=>v.truckNo!==tn?v:{
             ...v, loan:(v.loan||0)+overpaid, loanTxns:[...(v.loanTxns||[]),loanTxn]
@@ -9436,7 +9437,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
         // Stable ID per trip: prevents duplicate loan entries on re-save
         const _loanStableId = `LOAN-DSL-${editSheet.id}`;
         const _existingLoanTxn = (_loanVeh?.loanTxns||[]).find(t=>t.id===_loanStableId);
-        const _loanTxn = {id:_loanStableId, type:"given", date:today(),
+        const _loanTxn = {...(_existingLoanTxn?.addedAt ? {addedAt:_existingLoanTxn.addedAt, addedBy:_existingLoanTxn.addedBy} : stamp(()=>user)), id:_loanStableId, type:"given", date:today(),
           amount:_dieselDiff, lrNo:editSheet.lrNo||"", note:_loanNote};
         const _updLoanVeh = _loanVeh ? {
           ..._loanVeh,
@@ -18231,7 +18232,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
       // Also add to vehicle loan so it auto-recovers in the next trip's loanRecovery field
       if(vehicle) {
         const loanTxn = {
-          id: uid(), type:"loan", date:today(),
+          ...stamp(()=>user), id: uid(), type:"loan", date:today(),
           amount: deductAmt, lrNo: trip.lrNo||"",
           note: `Diesel over-deduct: LR ${trip.lrNo||"—"} — Est ₹${oldEst} → Actual ₹${newDiesel}. Recover in next trip.`
         };
@@ -21035,7 +21036,7 @@ This was already dispensed — only delete if it was recorded in error.`;
               const deductAmt = newTotal - oldEst;
               const vehicle = (vehicles||[]).find(v=>v.truckNo===trip.truckNo);
               const loanTxn = {
-                id: uid(), type:"loan", date:today(),
+                ...stamp(()=>user), id: uid(), type:"loan", date:today(),
                 amount: deductAmt, lrNo: trip.lrNo||"",
                 note: `Diesel recon adj: LR ${trip.lrNo||"--"} — Est Rs.${oldEst} -> Actual Rs.${newTotal}. Recover next trip.`
               };
@@ -22731,7 +22732,7 @@ function Vehicles({trips, setTrips, vehicles, setVehicles, driverPays, user, log
                 const veh = updatedVehicles[vIdx];
                 // Skip if already recorded (loan txn with this LR exists)
                 if((veh.loanTxns||[]).some(tx=>tx.lrNo===t.lrNo&&tx.type==="loan")) return;
-                const loanTxn = { id:uid(), type:"loan", date:t.date||today(),
+                const loanTxn = { ...stamp(()=>user), id:uid(), type:"loan", date:t.date||today(),
                   amount:overpaid, lrNo:t.lrNo,
                   note:`Backfill: negative net on LR ${t.lrNo} — ₹${overpaid.toLocaleString("en-IN")}` };
                 updatedVehicles[vIdx] = {
@@ -23169,7 +23170,7 @@ The loan recovery will auto-fill on the next trip for each affected vehicle.`);
                 <Btn onClick={()=>{
                   if(!lAmt||+lAmt<=0){alert("Enter loan amount.\nಸಾಲದ ಮೊತ್ತ ನಮೂದಿಸಿ.");return;}
                   const targetId = (ownerVehs.length>1 && lAcct2) ? lAcct2 : v.id;
-                  const txn={id:uid(),type:"given",date:lDate,amount:+lAmt,ref:lRef,accountName:lAcct,empId:lEmpId,note:""};
+                  const txn={...stamp(()=>user), id:uid(),type:"given",date:lDate,amount:+lAmt,ref:lRef,accountName:lAcct,empId:lEmpId,note:""};
                   const _cur = (vehicles||[]).find(x=>x.id===targetId);
                   if(!_cur){ alert("Vehicle not found — the loan was NOT added. Reload and try again."); return; }
                   const _updated = {..._cur, loan:(_cur.loan||0)+ +lAmt, loanTxns:[...(_cur.loanTxns||[]),txn]};
@@ -23224,7 +23225,7 @@ The loan recovery will auto-fill on the next trip for each affected vehicle.`);
                     ? ownerVehs.find(x=>x.truckNo===(linkedTrip2.truckNo||"").toUpperCase().trim())
                     : null;
                   const targetRecovId = targetVeh ? targetVeh.id : v.id;
-                  const txn={id:uid(),type:"recovery",date:rDate,amount:+rAmt,lrNo:rLR,ref:rRef,note:""};
+                  const txn={...stamp(()=>user), id:uid(),type:"recovery",date:rDate,amount:+rAmt,lrNo:rLR,ref:rRef,note:""};
                   const _curR = (vehicles||[]).find(x=>x.id===targetRecovId);
                   if(!_curR){ alert("Vehicle not found — the recovery was NOT recorded. Reload and try again."); return; }
                   const _updR = {..._curR, loanRecovered:(_curR.loanRecovered||0)+ +rAmt, loanTxns:[...(_curR.loanTxns||[]),txn]};
@@ -23267,6 +23268,7 @@ The loan recovery will auto-fill on the next trip for each affected vehicle.`);
                         </div>
                         {tx.type===PREV_YEAR_TYPE&&<div style={{fontSize:11,color:C.muted}}>Memo only — not counted in the loan balance</div>}
                         <div style={{fontSize:11,color:C.muted}}>{fmtD(tx.date)}{tx.ref?` · Ref: ${tx.ref}`:""}</div>
+                        <div style={{fontSize:10,color:C.muted,fontStyle:"italic",marginTop:1}}>{addedLabel(tx)}</div>
                         {tx.accountName&&<div style={{fontSize:11,color:C.muted}}>Acct: {tx.accountName}</div>}
                         {tx._truckNo&&ownerVehs.length>1&&<div style={{fontSize:11,color:C.blue}}>🚛 {tx._truckNo}</div>}
                         {tx.lrNo&&<div style={{fontSize:11,color:C.teal}}>LR: {tx.lrNo}</div>}
@@ -23476,7 +23478,7 @@ The loan recovery will auto-fill on the next trip for each affected vehicle.`);
                   const trip = srLR ? (trips||[]).find(t=>t.lrNo===srLR) : null;
                   const rate = trip?.givenRate||0;
                   const amount = +srAmt * rate;
-                  const txn={id:uid(),type:"recovery",date:today(),qty:+srAmt,lrNo:srLR,amount,note:""};
+                  const txn={...stamp(()=>user), id:uid(),type:"recovery",date:today(),qty:+srAmt,lrNo:srLR,amount,note:""};
                   setVehicles(p=>p.map(x=>x.id===sSheet?{...x,
                     shortageRecovered:(x.shortageRecovered||0)+amount,
                     shortageTxns:[...(x.shortageTxns||[]),txn]}:x));
@@ -23506,6 +23508,7 @@ The loan recovery will auto-fill on the next trip for each affected vehicle.`);
                           {tx.type==="shortage"?"⚠ Shortage":"💰 Recovery"} · {fmt(tx.amount||0)}
                         </div>
                         <div style={{fontSize:11,color:C.muted}}>{fmtD(tx.date)}</div>
+                        <div style={{fontSize:10,color:C.muted,fontStyle:"italic",marginTop:1}}>{addedLabel(tx)}</div>
                         {tx.lrNo&&<div style={{fontSize:11,color:C.blue}}>LR: {tx.lrNo}</div>}
                         {tx.type==="shortage" && isOwner && (employees||[]).length>0 && (
                           <select value={tx.empId||""} onClick={e=>e.stopPropagation()}
@@ -23889,6 +23892,7 @@ The loan recovery will auto-fill on the next trip for each affected vehicle.`);
                           </div>
                           {tx.type===PREV_YEAR_TYPE&&<div style={{fontSize:11,color:C.muted}}>Memo only — not counted in the loan balance</div>}
                           <div style={{fontSize:11,color:C.muted}}>{fmtD(tx.date)}{tx.ref?` · ${tx.ref}`:""}</div>
+                          <div style={{fontSize:10,color:C.muted,fontStyle:"italic",marginTop:1}}>{addedLabel(tx)}</div>
                           {tx.accountName&&<div style={{fontSize:11,color:C.muted}}>Acct: {tx.accountName}</div>}
                           {tx.lrNo&&<div style={{fontSize:11,color:C.blue}}>LR: {tx.lrNo}</div>}
                         </div>
@@ -23909,6 +23913,7 @@ The loan recovery will auto-fill on the next trip for each affected vehicle.`);
                         {tx.type==="shortage"?"⚠ Shortage":"💰 Recovery"} · {tx.qty}MT · ₹{fmt(tx.amount||0)}
                       </div>
                       <div style={{fontSize:11,color:C.muted}}>{fmtD(tx.date)}{tx.lrNo?` · LR: ${tx.lrNo}`:""}</div>
+                      <div style={{fontSize:10,color:C.muted,fontStyle:"italic",marginTop:1}}>{addedLabel(tx)}</div>
                     </div>
                   ))}
                 </>
@@ -24536,7 +24541,7 @@ function Employees({employees, setEmployees, trips, cashTransfers, setCashTransf
               <div style={{marginTop:10}}>
                 <Btn onClick={()=>{
                   if(!lAmt||+lAmt<=0){alert("Enter loan amount");return;}
-                  const txn={id:uid(),type:"given",date:lDate,amount:+lAmt,ref:lRef,createdBy:user.username};
+                  const txn={...stamp(()=>user), id:uid(),type:"given",date:lDate,amount:+lAmt,ref:lRef,createdBy:user.username};
                   setEmployees(p=>p.map(x=>x.id===lSheet?{...x,loan:(x.loan||0)+ +lAmt,loanTxns:[...(x.loanTxns||[]),txn]}:x));
                   log("EMP LOAN",`${e.name} +₹${fmt(+lAmt)} ref:${lRef}`);
                   setLAmt("");setLRef("");setLDate(today());
@@ -24555,7 +24560,7 @@ function Employees({employees, setEmployees, trips, cashTransfers, setCashTransf
               <div style={{marginTop:10}}>
                 <Btn onClick={()=>{
                   if(!rAmt||+rAmt<=0){alert("Enter recovery amount");return;}
-                  const txn={id:uid(),type:"recovery",date:rDate,amount:+rAmt,ref:rRef,createdBy:user.username};
+                  const txn={...stamp(()=>user), id:uid(),type:"recovery",date:rDate,amount:+rAmt,ref:rRef,createdBy:user.username};
                   setEmployees(p=>p.map(x=>x.id===lSheet?{...x,loanRecovered:(x.loanRecovered||0)+ +rAmt,loanTxns:[...(x.loanTxns||[]),txn]}:x));
                   log("EMP RECOVERY",`${e.name} ₹${fmt(+rAmt)} ref:${rRef}`);
                   setRAmt("");setRRef("");setRDate(today());
@@ -24580,6 +24585,7 @@ function Employees({employees, setEmployees, trips, cashTransfers, setCashTransf
                       </div>
                       {tx.ref&&<div style={{fontSize:10,color:C.muted,marginTop:2}}>Ref: {tx.ref}</div>}
                       {tx.note&&<div style={{fontSize:10,color:C.blue,marginTop:2}}>{tx.note}</div>}
+                      <div style={{fontSize:10,color:C.muted,fontStyle:"italic",marginTop:1}}>{addedLabel(tx)}</div>
                     </div>
                     {isOwner&&(
                       <button onClick={()=>{
@@ -24732,7 +24738,7 @@ function Employees({employees, setEmployees, trips, cashTransfers, setCashTransf
                   // Loan recovery embedded in payment
                   const recovAmt = salRecoverLoan&&+salLoanAmt>0 ? Math.min(+salLoanAmt, loanBal) : 0;
                   if(recovAmt>0){
-                    const lTxn={id:uid(),type:"recovery",date:salDate,amount:recovAmt,
+                    const lTxn={...stamp(()=>user), id:uid(),type:"recovery",date:salDate,amount:recovAmt,
                       ref:salRef,note:`${type==="salary"?"Salary":"TAFAL"} recovery · ${note}`,
                       createdBy:user.username};
                     setEmployees(p=>p.map(x=>x.id===salSheet?{...x,
@@ -29862,7 +29868,7 @@ function EmpTripGroup({ empId, emp, empTrips, totalBal, heldOnly=[], prevSnap=nu
     if(recoverTarget==="loan" && setEmployees) {
       setEmployees(prev => prev.map(e => {
         if(e.id!==empId) return e;
-        const txn = {id:uid(), type:"recovery", date:today(), amount:recoverTotal,
+        const txn = {...stamp(()=>user), id:uid(), type:"recovery", date:today(), amount:recoverTotal,
           note:`Recovered from vehicle balance(s): ${recoverTrips.map(t=>t.truckNo).join(", ")}`};
         const upd = {...e, loanRecovered:(e.loanRecovered||0)+recoverTotal, loanTxns:[...(e.loanTxns||[]),txn]};
         DB.saveEmployee(upd).catch(saveFail("saveEmployee loan recovery:"));
@@ -31100,7 +31106,7 @@ function DriverPayments({trips, setTrips, fyTrips, driverPays, setDriverPays, ve
       const veh      = (vehicles||[]).find(v=>v.truckNo===truckNo);
       if(veh) {
         const loanTxn = {
-          id: uid(),
+          ...stamp(()=>user), id: uid(),
           type: "loan",
           date: today(),
           amount: overpaid,
@@ -31271,7 +31277,7 @@ This will auto-recover in the next trip.`);
       if(reduction.loan>0) {
         const e = (employees||[]).find(x=>x.id===reduction.empId);
         if(e) {
-          const txn = {id:uid(), type:"recovery", date:reduction.date||today(), amount:reduction.loan, note};
+          const txn = {...stamp(()=>user), id:uid(), type:"recovery", date:reduction.date||today(), amount:reduction.loan, note};
           const upd = {...e, loanRecovered:(e.loanRecovered||0)+reduction.loan, loanTxns:[...(e.loanTxns||[]),txn]};
           setEmployees(prev=>prev.map(x=>x.id===upd.id?upd:x));
           try { await DB.saveEmployee(upd); }
