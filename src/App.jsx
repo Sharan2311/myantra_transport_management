@@ -17,6 +17,7 @@ let _drFormId = null;
 let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
+import { checkUtr, findDuplicateUtr } from "./utr_check.js";
 import { includeInByEmployee, employeeStatement, statementHtml } from "./byemp_logic.js";
 import { draftStatus, searchAdvices } from "./advice_mail.js";
 import { checkInvoiceLine, extraDeductionItems, splitShortage, appInvoiceTotals, holdsByInvoice, cleanAdvices } from "./advice_check.js";
@@ -30342,7 +30343,7 @@ function BulkSettleSheet({ unpaidTrips=[], employees=[], vehicles=[], user, onSa
         )}
 
         <div style={{display:"flex",gap:10}}>
-          <Field label="Transaction ID" value={utr} onChange={setUtr} placeholder="UTR / Ref no." half />
+          <Field label={init.requireUtr ? "Transaction ID (required)" : "Transaction ID"} value={utr} onChange={setUtr} placeholder="UTR / Ref no." half />
           <Field label="Date" value={date} onChange={setDate} type="date" half />
         </div>
         <Field label="Paid To" value={paidTo} onChange={v=>{setPaidTo(v); setTouchedPaidTo(true);}} placeholder="Recipient name…" />
@@ -30435,7 +30436,7 @@ function PaySelectedSheet({ init, onSave, onCancel }) {
   const redCheck = canReduce ? reductionCheck({ loanDue: init.loanDue, walletBal: init.walletBal, loanRed: lr, walletRed: wr, settle, totalPayable }) : { ok: true, errors: [] };
   const walletAfterRed = (+init.walletBal || 0) + ((+init.walletBal || 0) === 0 ? 0 : ((+init.walletBal || 0) < 0 ? wr : -wr));
   const skipCount = checkedTrips.filter(t => { const s = skipOf(t.id); return s.loan||s.shortage||s.diesel; }).length;
-  const canSave = settle > 0 && unallocated <= 0.5 && checkedTrips.length > 0 && redCheck.ok && !saving;
+  const canSave = settle > 0 && unallocated <= 0.5 && checkedTrips.length > 0 && redCheck.ok && !saving && (!init.requireUtr || !!utr.trim());
 
   const toggle = id => setChecked(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
 
@@ -30472,7 +30473,7 @@ function PaySelectedSheet({ init, onSave, onCancel }) {
     }));
     const reduction = (lr > 0 || wr > 0) ? { empId: init.empId, empName: init.empName || "", loan: lr, wallet: wr, payments: reductionPayments, date } : null;
     setSaving(true);
-    try { await onSave({ payments, skips: skipList, reduction, holdPouch: !!init.holdPouch }); } finally { setSaving(false); }
+    try { await onSave({ payments, skips: skipList, reduction, holdPouch: !!init.holdPouch, requireUtr: !!init.requireUtr }); } finally { setSaving(false); }
   };
 
   const chip = (on, label, onClick) => (
@@ -30555,6 +30556,7 @@ function PaySelectedSheet({ init, onSave, onCancel }) {
           full outline color={C.blue} disabled={!(amt>0)}>
           📄 Download Payment Advice (PDF)
         </Btn>
+        {init.requireUtr && !utr.trim() && settle > 0 && <div style={{color:C.red,fontSize:12,fontWeight:700}}>⚠ Enter the UTR / reference number to record this payment.</div>}
         <Btn onClick={handleSave} full color={C.green} disabled={!canSave}>
           {saving ? "Saving…" : `✓ Record ${fmt(settle)}${skipCount?` · ${skipCount} trip(s) edited`:""}`}
         </Btn>
@@ -30998,7 +31000,7 @@ This will auto-recover in the next trip.`);
   const savePayment = (t) => {
     // Check for duplicate UTR
     if(pf.utr) {
-      const dupUtr = (driverPays||[]).find(p=>p.utr===pf.utr);
+      const dupUtr = findDuplicateUtr(driverPays, pf.utr);
       if(dupUtr) {
         alert(`🚫 Duplicate UTR\n\nUTR ${pf.utr} was already recorded on ${dupUtr.date||"—"}.\nThis payment is already in the system.`);
         return;
@@ -31020,7 +31022,7 @@ This will auto-recover in the next trip.`);
     // Check for duplicate UTR before saving (app-level)
     const utrToCheck = (payments[0]?.utr||"").trim();
     if(utrToCheck) {
-      const dupUtr = (driverPays||[]).find(p=>(p.utr||"").trim()===utrToCheck);
+      const dupUtr = findDuplicateUtr(driverPays, utrToCheck);
       if(dupUtr) {
         alert(`🚫 Duplicate UTR\n\nUTR ${utrToCheck} was already recorded on ${dupUtr.date||"—"} for LR ${dupUtr.lrNo||"—"}.\nThis payment is already in the system — do not save again.`);
         setSplitSheet(null);
@@ -31055,14 +31057,21 @@ This will auto-recover in the next trip.`);
   // then record ONE UTR split across the trips and settle any that hit zero.
   // Deliberately does NOT go through autoSettle(): that works off the pre-edit
   // balance and would mis-read the extra as an overpayment (and add a loan).
-  const paySelectedTrips = async ({payments, skips, reduction=null, holdPouch=false}) => {
+  const paySelectedTrips = async ({payments, skips, reduction=null, holdPouch=false, requireUtr=false}) => {
+    // Reference (UTR) rules — see utr_check.js: case/spaces ignored, blank refused when required (By Employee),
+    // checked against the screen's list AND the database; if the database cannot be checked, NOTHING is saved.
     const utrToCheck = (payments[0]?.utr||"").trim();
-    if(utrToCheck) {
-      const dupUtr = (driverPays||[]).find(p=>(p.utr||"").trim()===utrToCheck);
-      if(dupUtr) {
-        alert(`🚫 Duplicate UTR\n\nUTR ${utrToCheck} was already recorded on ${dupUtr.date||"—"} for LR ${dupUtr.lrNo||"—"}.\nNothing was saved.`);
-        return;
-      }
+    let remote = [], lookupFailed = false;
+    if(utrToCheck && !findDuplicateUtr(driverPays, utrToCheck)) {
+      try { remote = await DB.findDriverPaysByUtr(utrToCheck); }
+      catch(e) { lookupFailed = true; log("UTR CHECK FAILED", `${utrToCheck} — ${e?.message||e}`); }
+    }
+    const chk = checkUtr({ utr: utrToCheck, required: requireUtr, known: driverPays, also: remote, lookupFailed });
+    if(!chk.ok) {
+      if(chk.reason==="blank") alert("🚫 Reference number needed\n\nEnter the UTR / reference number of this payment. Nothing was saved.");
+      else if(chk.reason==="lookup") alert(`🚫 Could not check UTR ${utrToCheck}\n\nThe database could not be reached to make sure this reference was not already used. Check your connection and try again. Nothing was saved.`);
+      else alert(`🚫 Duplicate UTR\n\nUTR ${utrToCheck} was already recorded on ${chk.dup.date||"—"} for LR ${chk.dup.lrNo||"—"}.\nNothing was saved.`);
+      return;
     }
     const edited = {}; // tripId -> trip after deductions removed
     for(const sk of skips) {
@@ -31674,7 +31683,7 @@ This will auto-recover in the next trip.`);
                   setDriverPays={setDriverPays} setTrips={setTrips} setEmployees={setEmployees}
                   setCashTransfers={setCashTransfers} cashTransfers={cashTransfers}
                   user={user} log={log}
-                  onPaySelected={(selTrips, typedAmount)=>setPaySelSheet({trips:selTrips, paidTo:emp?.name||"", title:"💰 Pay Selected Trips", ...(typedAmount>0?{amount:typedAmount}:{}),
+                  onPaySelected={(selTrips, typedAmount)=>setPaySelSheet({trips:selTrips, paidTo:emp?.name||"", title:"💰 Pay Selected Trips", requireUtr:true, ...(typedAmount>0?{amount:typedAmount}:{}),
                     ...(empId!=="unassigned" && emp ? {empId, empName:emp.name, loanDue:Math.max(0,(emp.loan||0)-(emp.loanRecovered||0)), walletBal:walletBalanceOf(cashTransfers, empId)} : {})})}
                 />
               );
