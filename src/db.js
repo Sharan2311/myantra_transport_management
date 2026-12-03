@@ -1,6 +1,7 @@
 // ─── db.js — all Supabase read/write operations ────────────────────────────
 import { supabase } from './supabase.js'
 import { mergeVehicleForSave } from './vehicle_merge.js'
+import { normalizeUtr, utrLikePattern } from './utr_check.js'
 
 const tripFromDB = r => ({
   id: r.id, type: r.type, lrNo: r.lr_no, diNo: r.di_no, truckNo: r.truck_no,
@@ -665,6 +666,14 @@ export const DB = {
   getDriverPays:   () => fetchRecent('mye_driver_payments', driverPayFromDB, 'date'),
   saveDriverPay:   p  => upsertOne('mye_driver_payments', driverPayToDB, p),
   deleteDriverPay: id => deleteOne('mye_driver_payments', id),
+  // Every saved payment with this reference (case / spaces ignored) — straight from the database, not the screen's
+  // (recent-only) list. Throws if the lookup fails: the caller must then NOT save.
+  findDriverPaysByUtr: async (utr) => {
+    const pat = utrLikePattern(utr); if (!pat) return []
+    const { data, error } = await supabase.from('mye_driver_payments').select('*').ilike('utr', pat).limit(200)
+    if (error) throw error
+    return (data || []).map(driverPayFromDB).filter(p => normalizeUtr(p.utr) === normalizeUtr(utr))
+  },
 
   getExpenses:     () => fetchRecent('mye_expenses', expenseFromDB, 'date'),
   saveExpense:     e  => upsertOne('mye_expenses', expenseToDB, e),
