@@ -19,6 +19,7 @@ import { isImportable, runPool } from "./drive_multi.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
 import { checkUtr, findDuplicateUtr } from "./utr_check.js";
 import { includeInByEmployee, employeeStatement, statementHtml } from "./byemp_logic.js";
+import { employeeLoanBook, emptyBook } from "./emp_loans_logic.js";
 import { draftStatus, searchAdvices } from "./advice_mail.js";
 import { checkInvoiceLine, extraDeductionItems, splitShortage, appInvoiceTotals, holdsByInvoice, cleanAdvices } from "./advice_check.js";
 import { restrictToSelection, diCat, tripHasCategory, followupByVehicle, followupHtml } from "./di_category.js";
@@ -705,6 +706,8 @@ const can = (user, p) => {
   // enforced inside the Employees component itself, not here, so this can safely combine
   // with any other role's permissions (e.g. a fleet manager who is also a driver).
   if(p==="employees" && perms.has("employees_view")) return true;
+  // Loans & Shortages by employee: owner/manager (see everyone) and employee_self (own only, enforced in the component)
+  if(p==="empLoans" && (perms.has("vehicles") || perms.has("employees_view"))) return true;
   return false;
 };
 // Multi-role-aware: user.role can be a comma-separated list (e.g. an
@@ -1293,6 +1296,9 @@ function BottomNav({tab, setTab, user, trips, driverPays, vehicles, dieselReques
     const moreIdx = items.findIndex(n=>n.id==="more");
     const walletItem = {id:"employees", icon:"💵", label:"My Wallet", perm:"employees"};
     if(moreIdx>=0) items.splice(moreIdx, 0, walletItem); else items.push(walletItem);
+    const loansItem = {id:"empLoans", icon:"🏦", label:"My Loans", perm:"empLoans"};
+    const mi2 = items.findIndex(n=>n.id==="more");
+    if(mi2>=0) items.splice(mi2, 0, loansItem); else items.push(loansItem);
   }
   const visibleItems = items.filter(n => (!n.perm || can(user, n.perm)) && canFeature(n.feat));
 
@@ -1368,6 +1374,7 @@ const MORE_TABS = [
   {id:"drivefolders", icon:"📁",label:"Drive folders", perm:"admin",       group:"info"},
   {id:"vehicles",  icon:"🚛",label:"Vehicles",       perm:"vehicles",     group:"fleet",   feat:"vehicles"},
   {id:"employees", icon:"👥",label:"Employees",      perm:"employees",    group:"fleet",   feat:"employees"},
+  {id:"empLoans",  icon:"🏦",label:"Loans & Shortages", perm:"empLoans",  group:"fleet",   feat:"employees"},
   {id:"payments",  icon:"💰",label:"Payments",        perm:"payments",   group:"finance", feat:"payment_scan"},
   {id:"expenses",  icon:"🧮",label:"Expenses",       perm:"payments",     group:"finance", feat:"expense_tracking"},
   {id:"reports",   icon:"📤",label:"Reports",        perm:"reports",      group:"info",    feat:"pdf_reports"},
@@ -2300,7 +2307,7 @@ function AppMain() {
     // expense record — so `vehicles` and expense-writing aren't needed here
     // even though the shared component references them for the fuller
     // owner/manager view.
-    employee_self: new Set(["users","settings","trips","cashTransfers"]),
+    employee_self: new Set(["users","settings","trips","cashTransfers","employees","vehicles"]), // employees+vehicles: needed by the Loans & Shortages tab (screen shows only own rows)
     // Husk screens read only their own mye_husk_* tables (HuskDB), nothing from the transport tables.
     husk_employee: new Set(["users","settings"]),
     husk_manager: new Set(["users","settings"]),
@@ -3034,6 +3041,7 @@ function AppMain() {
         {tab==="tasks"       && can(user,"tasks")       && <TasksMod    {...sp} />}
         {tab==="vehicles"   && can(user,"vehicles")   && <Vehicles   {...sp} />}
         {tab==="employees"  && can(user,"employees")  && <Employees  {...sp} />}
+        {tab==="empLoans"   && can(user,"empLoans")   && <EmpLoans   {...sp} />}
         {tab==="payments"   && can(user,"payments")   && <Payments   {...sp} />}
         {tab==="driverPay"  && can(user,"driverPay") && <DriverPayments {...sp} viewOnly={!canEdit(user,"driverPay")} setTab={setTab} />}
         {tab==="expenses"   && can(user,"payments")   && <ExpensesLedger {...sp} />}
@@ -24082,6 +24090,97 @@ The loan recovery will auto-fill on the next trip for each affected vehicle.`);
 }
 
 // ─── EMPLOYEES ────────────────────────────────────────────────────────────────
+
+// ─── LOANS & SHORTAGES BY EMPLOYEE ──────────────────────────────────────────
+// Read-only view built by emp_loans_logic.js. Owner/manager pick an employee; an employee_self login
+// sees only their own. "Not linked" money is shown to the owner with a Link button — linking only sets
+// empId on an entry (or adds one "opening balance" entry); the vehicle's stored loan/shortage is never changed.
+function EmpLoans({vehicles, setVehicles, employees, user, log}) {
+  const roles = (user?.role||"").split(",").map(r=>r.trim());
+  const isOwner = roles.includes("owner");
+  const selfOnly = roles.includes("employee_self") && !isOwner && !roles.includes("manager");
+  const fmt = n => Number(n||0).toLocaleString("en-IN",{minimumFractionDigits:0,maximumFractionDigits:0});
+  const fmtD = d => { if(!d) return "—"; const [y,m,dy]=String(d).split("-"); return dy?`${dy}-${m}-${y}`:d; };
+  const book = React.useMemo(()=>employeeLoanBook(vehicles, employees), [vehicles, employees]);
+  const emps = (employees||[]).filter(e=>!selfOnly || e.id===user?.assignedEmployeeId);
+  const [sel, setSel] = useState("");
+  const [kind, setKind] = useState("loans");
+  const [showAll, setShowAll] = useState(false);
+  const cur = sel && emps.some(e=>e.id===sel) ? sel : (emps.find(e=>(book.byEmp[e.id]?.loans.balance||0)+(book.byEmp[e.id]?.shortages.balance||0)>0)||emps[0])?.id;
+  const eb = (cur && book.byEmp[cur]) || emptyBook();
+  const part = eb[kind];
+  const rows = part.items.filter(i=>showAll || i.balance>0.5);
+  const link = (c, field, empId) => {
+    if(!empId) return;
+    const veh = (vehicles||[]).find(v=>v.id===c.vehicleId); if(!veh) return;
+    const key = field==="loans" ? "loanTxns" : "shortageTxns";
+    let list = veh[key]||[];
+    if(c.txnId) list = list.map(t=>t.id===c.txnId?{...t,empId}:t);
+    else list = [...list, {id:uid(), type: field==="loans"?"given":"shortage", date:"", amount:c.amount, empId, opening:true, note:"Opening balance (linked)"}];
+    const updated = {...veh, [key]:list};
+    setVehicles(p=>p.map(x=>x.id===veh.id?updated:x));
+    DB.saveVehicle(updated).catch(saveFail("saveVehicle link employee:"));
+    const en = (employees||[]).find(e=>e.id===empId)?.name||empId;
+    log && log("LOAN LINKED", `${veh.truckNo} ₹${fmt(c.amount)} ${field==="loans"?"loan":"shortage"} → ${en}`);
+  };
+  const unl = [...book.unlinked.loans.map(c=>({...c,field:"loans"})), ...book.unlinked.shortages.map(c=>({...c,field:"shortages"}))].filter(c=>c.balance>0.5);
+  const card = {background:C.card,border:`1px solid ${C.border}`,borderRadius:14,padding:12};
+  return (
+    <div style={{display:"flex",flexDirection:"column",gap:12}}>
+      <div style={{color:C.purple,fontWeight:800,fontSize:16}}>{selfOnly?"🏦 My Loans & Shortages":"🏦 Loans & Shortages by Employee"}</div>
+      {!selfOnly && emps.length>0 && (
+        <PillBar items={emps.map(e=>({id:e.id,label:e.name,color:C.purple}))} active={cur} onSelect={setSel} />
+      )}
+      {selfOnly && emps.length===0 && <div style={{...card,color:C.muted}}>Your login is not linked to an employee yet. Ask the owner.</div>}
+      {cur && (<>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:8}}>
+          <KPI label="Given through him" value={`₹${fmt(part.given)}`} color={C.red} />
+          <KPI label="Recovered" value={`₹${fmt(part.recovered)}`} color={C.green} />
+          <KPI label="Balance to recover" value={`₹${fmt(part.balance)}`} color={part.balance>0.5?C.orange:C.green} />
+        </div>
+        <PillBar items={[{id:"loans",label:`Vehicle loans · ₹${fmt(eb.loans.balance)}`,color:C.blue},{id:"shortages",label:`Shortages · ₹${fmt(eb.shortages.balance)}`,color:C.red}]} active={kind} onSelect={setKind} />
+        <div style={{color:C.muted,fontSize:11}}>Recoveries repay the oldest {kind==="loans"?"loan":"shortage"} on each vehicle first.</div>
+        {rows.length===0 && <div style={{...card,color:C.muted,textAlign:"center"}}>{part.items.length?"Nothing left to recover.":`No ${kind==="loans"?"loans":"shortages"} linked to this employee.`}</div>}
+        {rows.map((i,k)=>(
+          <div key={(i.txnId||"open")+i.vehicleId+k} style={{...card,borderLeft:`3px solid ${i.balance>0.5?C.orange:C.green}`}}>
+            <div style={{display:"flex",justifyContent:"space-between",gap:8}}>
+              <div style={{fontWeight:800,fontSize:13}}>🚛 {i.truckNo}{i.lrNo?` · LR ${i.lrNo}`:""}</div>
+              <div style={{fontWeight:800,color:i.balance>0.5?C.orange:C.green}}>{i.balance>0.5?`₹${fmt(i.balance)} due`:"Cleared"}</div>
+            </div>
+            <div style={{fontSize:11,color:C.muted,marginTop:3}}>
+              {i.kind==="opening"?"Opening balance (no dated entry)":fmtD(i.date)}{i.kind==="loan"?" · from diesel overpayment":""}{i.note&&i.kind!=="opening"?` · ${i.note}`:""}
+            </div>
+            <div style={{fontSize:12,marginTop:4}}>Given ₹{fmt(i.amount)} · Recovered ₹{fmt(i.recovered)}</div>
+          </div>
+        ))}
+        {part.items.length>rows.length && <button onClick={()=>setShowAll(true)} style={{background:"none",border:"none",color:C.blue,fontSize:12,cursor:"pointer"}}>Show {part.items.length-rows.length} cleared</button>}
+        {showAll && <button onClick={()=>setShowAll(false)} style={{background:"none",border:"none",color:C.blue,fontSize:12,cursor:"pointer"}}>Hide cleared</button>}
+      </>)}
+      {isOwner && unl.length>0 && (
+        <div style={{...card,border:`1.5px dashed ${C.orange}`}}>
+          <div style={{fontWeight:800,color:C.orange,fontSize:13}}>Not linked to any employee · ₹{fmt(book.unlinked.loanBalance+book.unlinked.shortageBalance)}</div>
+          <div style={{fontSize:11,color:C.muted,margin:"3px 0 8px"}}>Pick the employee to move it into his tab. Totals on the vehicle do not change.</div>
+          {unl.map((c,k)=>(
+            <div key={k} style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,padding:"6px 0",borderTop:k?`1px solid ${C.border}`:"none"}}>
+              <div style={{fontSize:12}}>🚛 {c.truckNo} · {c.field==="loans"?"Loan":"Shortage"}{c.kind==="opening"?" opening":""}{c.lrNo?` · LR ${c.lrNo}`:""}<br/><span style={{color:C.muted}}>₹{fmt(c.balance)} due{c.date?` · ${fmtD(c.date)}`:""}</span></div>
+              <select value="" onChange={e=>link(c,c.field,e.target.value)} style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:6,color:C.muted,fontSize:11,padding:"4px",maxWidth:140}}>
+                <option value="">Link to…</option>
+                {(employees||[]).map(e=><option key={e.id} value={e.id}>{e.name}</option>)}
+              </select>
+            </div>
+          ))}
+        </div>
+      )}
+      {isOwner && (book.overRecovered.length>0 || book.mismatches.length>0) && (
+        <div style={{...card,fontSize:11,color:C.muted}}>
+          {book.overRecovered.length>0 && <div>⚠ Recovered more than lent on: {book.overRecovered.map(o=>`${o.truckNo} (${o.kind}, ₹${fmt(o.amount)})`).join(", ")}</div>}
+          {book.mismatches.length>0 && <div style={{marginTop:4}}>⚠ Entries exceed the vehicle's stored total on: {book.mismatches.map(o=>`${o.truckNo} (${o.kind}, ₹${fmt(o.amount)})`).join(", ")}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Employees({employees, setEmployees, trips, cashTransfers, setCashTransfers, setExpenses, user, log, vehicles=[]}) {
   const [sheet,  setSheet]  = useState(false);
   const [lSheet, setLSheet] = useState(null);
