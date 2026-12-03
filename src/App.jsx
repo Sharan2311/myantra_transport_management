@@ -17,7 +17,7 @@ let _drFormId = null;
 let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
-import { includeInByEmployee, employeeStatement, statementHtml } from "./byemp_logic.js";
+import { includeInByEmployee, employeeStatement, statementHtml, tripBreakdown, balanceBreakdown } from "./byemp_logic.js";
 import { draftStatus, searchAdvices } from "./advice_mail.js";
 import { checkInvoiceLine, extraDeductionItems, splitShortage, appInvoiceTotals, holdsByInvoice, cleanAdvices } from "./advice_check.js";
 import { restrictToSelection, diCat, tripHasCategory, followupByVehicle, followupHtml } from "./di_category.js";
@@ -29632,6 +29632,8 @@ function RequestPaymentSheet({trip, vehicles, setVehicles, employees, paymentReq
 function EmpTripGroup({ empId, emp, empTrips, totalBal, pouchHeld=0, settledOwed=0, settledCount=0, heldOnly=[], prevSnap=null, balSnaps=[], paymentRequests, setPaymentRequests, setPayReqSheet, requestPaymentGuarded, vehicles, fmt,
   setDriverPays, setTrips, setEmployees, setCashTransfers, cashTransfers, user, log, onPaySelected }) {
   const [open, setOpen] = useState(true);
+  const [whyOpen, setWhyOpen] = useState(false);   // "Not payable yet — why?" breakdown
+  const bd = balanceBreakdown(empTrips);
   // "Pay selected": tick any number of this employee's trips (or all) and record one payment with a reference ID
   const [payMode, setPayMode] = useState(false);
   const [paySel, setPaySel] = useState(new Set());
@@ -29749,11 +29751,18 @@ function EmpTripGroup({ empId, emp, empTrips, totalBal, pouchHeld=0, settledOwed
             {emp?.name||"Unassigned"} {empId==="unassigned"&&<span style={{fontSize:10,color:"#888"}}>(no employee linked)</span>}
           </div>
           <div style={{fontSize:11,color:"#666",marginTop:2}}>
-            {empTrips.length+heldOnly.length} trip{empTrips.length+heldOnly.length>1?"s":""} · Balance due: <b style={{color:"#dc2626"}}>₹{totalBal.toLocaleString("en-IN")}</b>
-             {(pouchHeld>0||settledOwed>0) && <div style={{fontSize:11,color:"#0f766e",marginTop:2}}>
-               {pouchHeld>0 && <span><b>Pouch held ₹{pouchHeld.toLocaleString("en-IN")}</b> · </span>}
-               {settledOwed>0 && <span><b>Marked settled but still owed ₹{Math.round(settledOwed).toLocaleString("en-IN")}</b> ({settledCount} trip{settledCount>1?"s":""}) · </span>}
-               payable now <b>₹{Math.round(totalBal-pouchHeld-settledOwed).toLocaleString("en-IN")}</b> — all included in the total above</div>}
+            {empTrips.length+heldOnly.length} trip{empTrips.length+heldOnly.length>1?"s":""} · Balance due: <b style={{color:"#dc2626"}}>₹{bd.total.toLocaleString("en-IN")}</b>
+             <div style={{fontSize:12,marginTop:4,lineHeight:1.5}}>
+               <div>Payable now <b style={{color:"#059669"}}>₹{bd.payable.toLocaleString("en-IN")}</b> <span style={{color:"#888"}}>({bd.payableTrips} trip{bd.payableTrips===1?"":"s"})</span></div>
+               {bd.notPayable>0 && <div onClick={(e)=>{e.stopPropagation(); setWhyOpen(p=>!p);}} style={{cursor:"pointer"}}>
+                 Not payable yet <b style={{color:"#b45309"}}>₹{bd.notPayable.toLocaleString("en-IN")}</b> <span style={{color:"#0f766e",fontWeight:700}}>{whyOpen?"▲ hide":"▼ why?"}</span></div>}
+               <div style={{color:"#666"}}>Total balance ₹{bd.total.toLocaleString("en-IN")} = payable now + not payable yet</div>
+               {whyOpen && <div onClick={(e)=>e.stopPropagation()} style={{marginTop:6,padding:"8px 10px",background:"#fffbeb",border:"1px solid #fde68a",borderRadius:8,fontSize:11,color:"#444"}}>
+                 {bd.pouch>0 && <div style={{marginBottom:6}}><b>Pouch held ₹{bd.pouch.toLocaleString("en-IN")}</b> ({bd.pouchTrips} trip{bd.pouchTrips===1?"":"s"}) — held back from the driver until the sealed invoice / confirmation comes in. Payable once the pouch is released.</div>}
+                 {bd.check>0 && <div><b style={{color:"#b91c1c"}}>⚠ Check payments ₹{bd.check.toLocaleString("en-IN")}</b> ({bd.checkTrips.length} trip{bd.checkTrips.length===1?"":"s"}) — these trips are marked settled, but the payments recorded are less than what they were settled for. Nothing is waiting to be released: check whether the driver was paid.
+                   {bd.checkTrips.map(c=><div key={c.id} style={{marginTop:2}}>{c.lrNo} · {c.truckNo} · {c.date} · <b>₹{c.amount.toLocaleString("en-IN")}</b></div>)}</div>}
+               </div>}
+             </div>
              {prevSnap && <div style={{fontSize:11,color:C.muted,marginTop:2}}>Last saved {prevSnap.date}: ₹{Math.round(prevSnap.total).toLocaleString("en-IN")} · now {totalBal-prevSnap.total>=0?"+":"−"}₹{Math.abs(Math.round(totalBal-prevSnap.total)).toLocaleString("en-IN")}</div>}
           </div>
         </div>
@@ -29834,7 +29843,10 @@ function EmpTripGroup({ empId, emp, empTrips, totalBal, pouchHeld=0, settledOwed
               <div style={{textAlign:"right",flexShrink:0}}>
                 {/* Show the full amount still owed (same figure the group total adds up); payments/requests still use t.balance */}
                 <div style={{fontWeight:800,fontSize:14,color:"#dc2626"}}>₹{Math.round((t.balancePlain||0)*100)/100>0 ? (Math.round((t.balancePlain||0)*100)/100).toLocaleString("en-IN") : t.balance.toLocaleString("en-IN")}</div>
-                {(t.balancePlain||0)-t.balance>=1 && <div style={{fontSize:9,color:"#0f766e",fontWeight:700}}>{t.driverSettled ? "SETTLED · STILL OWED" : `₹${Math.round(t.balancePlain-t.balance).toLocaleString("en-IN")} POUCH HELD`}</div>}
+                {(()=>{ const b=tripBreakdown(t); return <>
+                  {b.pouch>=1 && <div style={{fontSize:9,color:"#0f766e",fontWeight:700}}>₹{Math.round(b.pouch).toLocaleString("en-IN")} POUCH HELD</div>}
+                  {b.check>=1 && <div style={{fontSize:9,color:"#b91c1c",fontWeight:700}}>⚠ CHECK PAYMENTS ₹{Math.round(b.check).toLocaleString("en-IN")}</div>}
+                </>; })()}
                 {hasPendingReq(t.id) &&<div style={{fontSize:9,color:"#7c3aed",fontWeight:700}}>REQ SENT</div>}
               </div>
             </div>
