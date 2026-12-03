@@ -28,7 +28,7 @@ import { findDieselDuplicates } from "./diesel_dupes.js";
 import { dieselReportHtml } from "./diesel_report.js";
 import { recoverCapFor, recoverOk, walletAfter, walletDelta, defaultTarget } from "./recover_target.js";
 import { walletBalanceOf, buildRecovery, recoveryReportHtml, buildRecoveryOverview, recoveryOverviewHtml, assignTrucks } from "./recovery_logic.js";
-import { payableAfterSkips, pouchHoldOf, payEligible, paySelectionTotal, payOrder, allocateTotal, splitReduction, reductionCheck } from "./pay_selected_logic.js";
+import { payableAfterSkips, pouchHoldOf, payEligible, paySelectionTotal, payOrder, allocateTotal, splitReduction, reductionCheck, pickTripsForAmount, settleDecision } from "./pay_selected_logic.js";
 import { normDI, partyGrFile, partyDocsMissing, matchInvoices, routeDroppedDocs } from "./party_files.js";
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { DB } from "./db.js";
@@ -29629,13 +29629,14 @@ function RequestPaymentSheet({trip, vehicles, setVehicles, employees, paymentReq
 // Record bank transfers against a trip. "Balance due" auto-updates.
 // ─── EMPLOYEE TRIP GROUP ─────────────────────────────────────────────────────
 // Groups all unpaid trips for one employee — can request payment for each or all together
-function EmpTripGroup({ empId, emp, empTrips, totalBal, pouchHeld=0, settledOwed=0, settledCount=0, heldOnly=[], prevSnap=null, balSnaps=[], paymentRequests, setPaymentRequests, setPayReqSheet, requestPaymentGuarded, vehicles, fmt,
+function EmpTripGroup({ empId, emp, empTrips, totalBal, heldOnly=[], prevSnap=null, balSnaps=[], paymentRequests, setPaymentRequests, setPayReqSheet, requestPaymentGuarded, vehicles, fmt,
   setDriverPays, setTrips, setEmployees, setCashTransfers, cashTransfers, user, log, onPaySelected }) {
   const [open, setOpen] = useState(true);
   // "Pay selected": tick any number of this employee's trips (or all) and record one payment with a reference ID
   const [payMode, setPayMode] = useState(false);
   const [paySel, setPaySel] = useState(new Set());
-  const canPaySel = (user?.role==="owner"||user?.role==="manager") && !!onPaySelected;
+  const [payAmt, setPayAmt] = useState("");   // typed amount -> the oldest trips are ticked until it is covered
+  const canPaySel = user?.role==="owner" && !!onPaySelected;   // owner only (Dec 2026)
   const payable = payEligible(empTrips);
   const paySelTotal = paySelectionTotal(empTrips, paySel);
   const [selected, setSelected] = useState(new Set(empTrips.map(t=>t.id)));
@@ -29749,11 +29750,7 @@ function EmpTripGroup({ empId, emp, empTrips, totalBal, pouchHeld=0, settledOwed
             {emp?.name||"Unassigned"} {empId==="unassigned"&&<span style={{fontSize:10,color:"#888"}}>(no employee linked)</span>}
           </div>
           <div style={{fontSize:11,color:"#666",marginTop:2}}>
-            {empTrips.length+heldOnly.length} trip{empTrips.length+heldOnly.length>1?"s":""} · Balance due: <b style={{color:"#dc2626"}}>₹{totalBal.toLocaleString("en-IN")}</b>
-             {(pouchHeld>0||settledOwed>0) && <div style={{fontSize:11,color:"#0f766e",marginTop:2}}>
-               {pouchHeld>0 && <span><b>Pouch held ₹{pouchHeld.toLocaleString("en-IN")}</b> · </span>}
-               {settledOwed>0 && <span><b>Marked settled but still owed ₹{Math.round(settledOwed).toLocaleString("en-IN")}</b> ({settledCount} trip{settledCount>1?"s":""}) · </span>}
-               payable now <b>₹{Math.round(totalBal-pouchHeld-settledOwed).toLocaleString("en-IN")}</b> — all included in the total above</div>}
+            {empTrips.length+heldOnly.length} trip{empTrips.length+heldOnly.length>1?"s":""} · Balance due: <b style={{color:"#dc2626"}}>₹{Math.round(totalBal*100)/100>0?(Math.round(totalBal*100)/100).toLocaleString("en-IN"):"0"}</b>
              {prevSnap && <div style={{fontSize:11,color:C.muted,marginTop:2}}>Last saved {prevSnap.date}: ₹{Math.round(prevSnap.total).toLocaleString("en-IN")} · now {totalBal-prevSnap.total>=0?"+":"−"}₹{Math.abs(Math.round(totalBal-prevSnap.total)).toLocaleString("en-IN")}</div>}
           </div>
         </div>
@@ -29778,18 +29775,27 @@ function EmpTripGroup({ empId, emp, empTrips, totalBal, pouchHeld=0, settledOwed
               {!payMode ? (
                 <button onClick={()=>{setPayMode(true);setPaySel(new Set());}}
                   style={{background:"#10b981",color:"#fff",border:"none",borderRadius:8,padding:"8px",fontSize:12,fontWeight:700,cursor:"pointer"}}>
-                  ☑ Select trips to pay ({payable.length} payable · {fmt(payable.reduce((s,t)=>s+t.balance,0))})
+                  ☑ Select trips to pay ({payable.length} trips · {fmt(payable.reduce((s,t)=>s+(+t.balancePlain||0),0))})
                 </button>
               ) : (
                 <>
                   <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",fontSize:12}}>
-                    <button onClick={()=>setPaySel(new Set(payable.map(t=>t.id)))} style={{fontSize:11,fontWeight:700,cursor:"pointer"}}>Select all ({payable.length})</button>
-                    <button onClick={()=>setPaySel(new Set())} style={{fontSize:11,cursor:"pointer"}}>Clear</button>
-                    <button onClick={()=>{setPayMode(false);setPaySel(new Set());}} style={{fontSize:11,cursor:"pointer",marginLeft:"auto"}}>Cancel</button>
+                    <button onClick={()=>{setPayAmt("");setPaySel(new Set(payable.map(t=>t.id)));}} style={{fontSize:11,fontWeight:700,cursor:"pointer"}}>Select all ({payable.length})</button>
+                    <button onClick={()=>{setPayAmt("");setPaySel(new Set());}} style={{fontSize:11,cursor:"pointer"}}>Clear</button>
+                    <button onClick={()=>{setPayMode(false);setPaySel(new Set());setPayAmt("");}} style={{fontSize:11,cursor:"pointer",marginLeft:"auto"}}>Cancel</button>
                   </div>
+                  {(()=>{ const pick = pickTripsForAmount(payOrder(payable).map(t=>({id:t.id,payable:+t.balancePlain||0})), payAmt); const pt = pick.part && (payable.find(x=>x.id===pick.part.id)||{});
+                    return <div style={{display:"flex",flexDirection:"column",gap:4}}>
+                      <label style={{fontSize:11,color:"#065f46",fontWeight:700}}>Or enter an amount ₹ — the oldest trips are ticked for you</label>
+                      <input type="number" inputMode="decimal" value={payAmt} placeholder="e.g. 25000"
+                        onChange={e=>{ const v=e.target.value; setPayAmt(v); setPaySel(pickTripsForAmount(payOrder(payable).map(t=>({id:t.id,payable:+t.balancePlain||0})), v).ids); }}
+                        style={{border:"1px solid #10b98155",borderRadius:8,padding:"7px 9px",fontSize:13}} />
+                      {pick.part && <div style={{fontSize:11,color:"#1d4ed8"}}>Last trip {pt.lrNo||pt.truckNo} gets a part payment: {fmt(pick.part.pay)} of {fmt(pick.part.of)}.</div>}
+                      {pick.short>0.5 && <div style={{fontSize:11,color:"#b45309"}}>⚠ {fmt(pick.short)} is more than all trips owe ({fmt(paySelectionTotal(payable,new Set(payable.map(t=>t.id))))}).</div>}
+                    </div>; })()}
                   <div style={{fontSize:12,fontWeight:700,color:"#065f46"}}>{paySel.size} trip{paySel.size===1?"":"s"} selected · {fmt(paySelTotal)}</div>
                   <button disabled={paySel.size===0}
-                    onClick={()=>{ onPaySelected(payOrder(payable.filter(t=>paySel.has(t.id)))); setPayMode(false); setPaySel(new Set()); }}
+                    onClick={()=>{ onPaySelected(payOrder(payable.filter(t=>paySel.has(t.id))), +payAmt>0 ? +payAmt : undefined); setPayMode(false); setPaySel(new Set()); setPayAmt(""); }}
                     style={{background:paySel.size===0?"#ccc":"#059669",color:"#fff",border:"none",borderRadius:8,padding:"9px",fontSize:12,fontWeight:800,cursor:paySel.size===0?"not-allowed":"pointer"}}>
                     💰 Pay Selected — enter reference ID
                   </button>
@@ -29817,7 +29823,7 @@ function EmpTripGroup({ empId, emp, empTrips, totalBal, pouchHeld=0, settledOwed
               background:"#f8fafc",borderRadius:8,padding:"8px 10px",
               border:`1px solid ${hasPendingReq(t.id)?"#a855f733":"#e2e8f0"}`}}>
               {payMode && (payable.some(x=>x.id===t.id)
-                ? <input type="checkbox" title="Select to pay" checked={paySel.has(t.id)} onChange={()=>setPaySel(p=>{const n=new Set(p); n.has(t.id)?n.delete(t.id):n.add(t.id); return n;})} style={{width:17,height:17,flexShrink:0,accentColor:"#059669"}} />
+                ? <input type="checkbox" title="Select to pay" checked={paySel.has(t.id)} onChange={()=>{setPayAmt("");setPaySel(p=>{const n=new Set(p); n.has(t.id)?n.delete(t.id):n.add(t.id); return n;});}} style={{width:17,height:17,flexShrink:0,accentColor:"#059669"}} />
                 : <span style={{width:17,flexShrink:0}} />)}
               <input type="checkbox" checked={selected.has(t.id)}
                 onChange={()=>setSelected(p=>{
@@ -29832,9 +29838,9 @@ function EmpTripGroup({ empId, emp, empTrips, totalBal, pouchHeld=0, settledOwed
                 <div style={{fontSize:11,color:"#888"}}>{t.from}→{t.to} · {t.qty}MT · {t.date}</div>
               </div>
               <div style={{textAlign:"right",flexShrink:0}}>
-                {/* Show the full amount still owed (same figure the group total adds up); payments/requests still use t.balance */}
+                {/* ONE figure: the full amount still owed on the trip (pouch included) — the same number the group total adds up */}
                 <div style={{fontWeight:800,fontSize:14,color:"#dc2626"}}>₹{Math.round((t.balancePlain||0)*100)/100>0 ? (Math.round((t.balancePlain||0)*100)/100).toLocaleString("en-IN") : t.balance.toLocaleString("en-IN")}</div>
-                {(t.balancePlain||0)-t.balance>=1 && <div style={{fontSize:9,color:"#0f766e",fontWeight:700}}>{t.driverSettled ? "SETTLED · STILL OWED" : `₹${Math.round(t.balancePlain-t.balance).toLocaleString("en-IN")} POUCH HELD`}</div>}
+                {t.driverSettled && <div style={{fontSize:9,color:"#64748b",fontWeight:700}}>SETTLED · reopens when paid</div>}
                 {hasPendingReq(t.id) &&<div style={{fontSize:9,color:"#7c3aed",fontWeight:700}}>REQ SENT</div>}
               </div>
             </div>
@@ -30388,8 +30394,8 @@ function PaySelectedSheet({ init, onSave, onCancel }) {
   const toggleSkip = (id, k) => setSkips(p => ({...p, [id]: {...(p[id]||{}), [k]: !(p[id]||{})[k]}}));
 
   // Balance after dropping the chosen deductions — same maths as tripWithBalance.
-  // The party pouch is HELD (same as tripWithBalance / the selected-requests total) — see pay_selected_logic.js.
-  const calc = (t) => payableAfterSkips(t, skipOf(t.id));
+  // By Employee: the party pouch is PAID (owner, Dec 2026) — payable = the trip's full balance. The other flows pass init.holdPouch and keep holding it. See pay_selected_logic.js.
+  const calc = (t) => payableAfterSkips(t, skipOf(t.id), { holdPouch: !!init.holdPouch });
 
   const [amount, setAmount] = useState(init.amount ? String(init.amount) : "");
   const [amountTouched, setAmountTouched] = useState(!!init.amount);
@@ -30410,7 +30416,7 @@ function PaySelectedSheet({ init, onSave, onCancel }) {
     const amt = +init.amount || 0;
     if (!(init.autoFill && amt > 0)) return new Set(trips.map(t => t.id));
     let running = 0; const ids = new Set();
-    for (const t of trips) { if (running >= amt) break; ids.add(t.id); running += t.balance; }
+    for (const t of trips) { if (running >= amt) break; ids.add(t.id); running += (+t.balancePlain || t.balance || 0); }
     return ids;
   });
   const checkedTrips = trips.filter(t => checked.has(t.id));
@@ -30466,7 +30472,7 @@ function PaySelectedSheet({ init, onSave, onCancel }) {
     }));
     const reduction = (lr > 0 || wr > 0) ? { empId: init.empId, empName: init.empName || "", loan: lr, wallet: wr, payments: reductionPayments, date } : null;
     setSaving(true);
-    try { await onSave({ payments, skips: skipList, reduction }); } finally { setSaving(false); }
+    try { await onSave({ payments, skips: skipList, reduction, holdPouch: !!init.holdPouch }); } finally { setSaving(false); }
   };
 
   const chip = (on, label, onClick) => (
@@ -30498,7 +30504,7 @@ function PaySelectedSheet({ init, onSave, onCancel }) {
                   </div>
                   <div style={{textAlign:"right"}}>
                     <div style={{fontWeight:800,color:C.accent,whiteSpace:"nowrap"}}>{fmt(c.payable)}</div>
-                    {c.payable !== t.balance && <div style={{fontSize:10,color:C.muted,textDecoration:"line-through"}}>{fmt(t.balance)}</div>}
+                    {c.payable !== (+t.balancePlain || t.balance) && <div style={{fontSize:10,color:C.muted,textDecoration:"line-through"}}>{fmt(+t.balancePlain || t.balance)}</div>}
                     {on && alloc[t.id] > 0 && alloc[t.id] < c.payable && <div style={{fontSize:10,color:C.blue}}>pay {fmt(alloc[t.id])}</div>}
                   </div>
                 </label>
@@ -31049,7 +31055,7 @@ This will auto-recover in the next trip.`);
   // then record ONE UTR split across the trips and settle any that hit zero.
   // Deliberately does NOT go through autoSettle(): that works off the pre-edit
   // balance and would mis-read the extra as an overpayment (and add a loan).
-  const paySelectedTrips = async ({payments, skips, reduction=null}) => {
+  const paySelectedTrips = async ({payments, skips, reduction=null, holdPouch=false}) => {
     const utrToCheck = (payments[0]?.utr||"").trim();
     if(utrToCheck) {
       const dupUtr = (driverPays||[]).find(p=>(p.utr||"").trim()===utrToCheck);
@@ -31134,7 +31140,10 @@ This will auto-recover in the next trip.`);
       }
       log("PAY SELECTED LOAN/WALLET", `${reduction.empName||reduction.empId}: loan ${fmt(reduction.loan)}, wallet ${fmt(reduction.wallet)}`);
     }
-    // Settle trips whose balance reached zero (against the EDITED trip)
+    // After the payment: a trip whose balance reached zero is settled; a trip that was settled but still owes money
+    // is reopened. All against the EDITED trip. In By Employee the pouch is paid with the rest, so it is NOT held
+    // back when working out the balance. pouchReleased is deliberately left alone: a settled trip with a RELEASED
+    // pouch shows a "Request Payment" button for it, which would invite paying the same pouch twice.
     const paidNow = {};
     allPays.forEach(p=>{ paidNow[p.tripId]=(paidNow[p.tripId]||0)+p.amount; });
     for(const tripId of Object.keys(paidNow)) {
@@ -31144,14 +31153,25 @@ This will auto-recover in the next trip.`);
         ? t.diLines.reduce((a,d)=>a+(d.qty||0)*(d.givenRate||0),0)
         : (t.qty||0)*(t.givenRate||0);
       const deducts = (t.advance||0)+(t.tafal||0)+(t.dieselEstimate||0)+((t.shortage||0)*(t.givenRate||0))
-        +(t.shortageRecovery||0)+(t.loanRecovery||0)+pouchHoldOf(t);
+        +(t.shortageRecovery||0)+(t.loanRecovery||0)+(holdPouch ? pouchHoldOf(t) : 0);
       const netDue = Math.max(0, gross - deducts);
       const paidBefore = (driverPays||[]).filter(p=>p.tripId===tripId).reduce((a,p)=>a+(p.amount||0),0);
-      if(netDue - (paidBefore + paidNow[tripId]) <= 0.5 && !t.driverSettled) {
+      const act = settleDecision({ netDue, paidBefore, paidNow: paidNow[tripId], wasSettled: !!t.driverSettled });
+      if(act==="settle" && !t.driverSettled) {
         const done = {...t, driverSettled:true, settledBy:user.username, netPaid:netDue};
         setTrips(prev=>prev.map(x=>x.id===done.id?done:x));
         DB.saveTrip(done).catch(saveFail("settle (pay selected):"));
         log("AUTO SETTLED", `LR:${t.lrNo} ${t.truckNo} — paid in full`);
+      } else if(act==="settle" && t.driverSettled) {
+        const done = {...t, netPaid:netDue};
+        setTrips(prev=>prev.map(x=>x.id===done.id?done:x));
+        DB.saveTrip(done).catch(saveFail("re-settle (pay selected):"));
+        log("RE-SETTLED", `LR:${t.lrNo} ${t.truckNo} — reopened and paid in full`);
+      } else if(act==="reopen") {
+        const open = {...t, driverSettled:false, settledBy:"", netPaid:0};
+        setTrips(prev=>prev.map(x=>x.id===open.id?open:x));
+        DB.saveTrip(open).catch(saveFail("reopen (pay selected):"));
+        log("TRIP REOPENED", `LR:${t.lrNo} ${t.truckNo} — was settled but still owes money; part-paid`);
       }
       if(t.lrNo) markRequestsDoneForLR(t.lrNo);
     }
@@ -31488,7 +31508,7 @@ This will auto-recover in the next trip.`);
                 <Btn onClick={()=>setPaySelSheet({
                   trips:[...sel].sort((a,b)=>(a.date||"").localeCompare(b.date||"")||(a.createdAt||"").localeCompare(b.createdAt||"")),
                   paidTo:(employees||[]).find(e=>e.id===empFilter)?.name||"",
-                  title:"💰 Pay Selected Trips",
+                  title:"💰 Pay Selected Trips", holdPouch:true,
                 })} sm color={C.green}>💰 Pay Selected</Btn>
               </div>
             );
@@ -31643,13 +31663,10 @@ This will auto-recover in the next trip.`);
               // doesn't jump; the held pouch is shown separately in the group.
               const heldOnly = heldOnlyByEmp[empId]||[];
               const totalBal = empTrips.reduce((s,t)=>s+t.balancePlain,0);
-              const pouchHeld = empTrips.filter(t=>!t.driverSettled).reduce((s,t)=>s+Math.max(0, t.balancePlain - t.balance),0);
-              const settledOwed = empTrips.filter(t=>t.driverSettled).reduce((s,t)=>s+t.balancePlain,0);
-              const settledCount = empTrips.filter(t=>t.driverSettled).length;
               const [empGroupOpen, setEmpGroupOpen] = [null,null]; // handled per-instance below
               return (
                 <EmpTripGroup key={empId}
-                  empId={empId} emp={emp} empTrips={empTrips} totalBal={totalBal} pouchHeld={pouchHeld} settledOwed={settledOwed} settledCount={settledCount} heldOnly={heldOnly} balSnaps={balSnaps} prevSnap={(()=>{ const k=empId==="unassigned"?"":empId; const d=today(); return (balSnaps||[]).filter(x=>x.empId===k && x.date<d).sort((a,b)=>b.date.localeCompare(a.date))[0]||null; })()}
+                  empId={empId} emp={emp} empTrips={empTrips} totalBal={totalBal} heldOnly={heldOnly} balSnaps={balSnaps} prevSnap={(()=>{ const k=empId==="unassigned"?"":empId; const d=today(); return (balSnaps||[]).filter(x=>x.empId===k && x.date<d).sort((a,b)=>b.date.localeCompare(a.date))[0]||null; })()}
                   paymentRequests={paymentRequests||[]} setPaymentRequests={setPaymentRequests}
                   setPayReqSheet={setPayReqSheet}
                   requestPaymentGuarded={requestPaymentGuarded}
@@ -31657,7 +31674,7 @@ This will auto-recover in the next trip.`);
                   setDriverPays={setDriverPays} setTrips={setTrips} setEmployees={setEmployees}
                   setCashTransfers={setCashTransfers} cashTransfers={cashTransfers}
                   user={user} log={log}
-                  onPaySelected={selTrips=>setPaySelSheet({trips:selTrips, paidTo:emp?.name||"", title:"💰 Pay Selected Trips",
+                  onPaySelected={(selTrips, typedAmount)=>setPaySelSheet({trips:selTrips, paidTo:emp?.name||"", title:"💰 Pay Selected Trips", ...(typedAmount>0?{amount:typedAmount}:{}),
                     ...(empId!=="unassigned" && emp ? {empId, empName:emp.name, loanDue:Math.max(0,(emp.loan||0)-(emp.loanRecovered||0)), walletBal:walletBalanceOf(cashTransfers, empId)} : {})})}
                 />
               );
@@ -31989,7 +32006,7 @@ This will auto-recover in the next trip.`);
                 {sel.length>0 && (
                   <Btn onClick={()=>setPaySelSheet({
                     trips:[...selTrips].sort((a,b)=>(a.date||"").localeCompare(b.date||"")||(a.createdAt||"").localeCompare(b.createdAt||"")),
-                    title:"💰 Pay Selected Requests",
+                    title:"💰 Pay Selected Requests", holdPouch:true,
                   })} sm color={C.green}>💰 Pay Selected</Btn>
                 )}
               </div>
@@ -32346,7 +32363,7 @@ This will auto-recover in the next trip.`);
             setSplitSheet(null);
             setPaySelSheet({ trips:cands, amount:info.amount, utr:info.utr, date:info.date,
               paidTo:info.paidTo||emp?.name||"", notes:info.notes||"", autoFill:true,
-              title:`📷 Scanned payment → ${emp?.name||"employee"}` });
+              title:`📷 Scanned payment → ${emp?.name||"employee"}`, holdPouch:true });
           } : null}
         />
       )}

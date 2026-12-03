@@ -23,10 +23,13 @@ t("statement lists every trip with balance for that employee and the total equal
   assert.equal(s.total, s.rows.reduce((x, r) => x + r.balance, 0));
   assert.equal(s.trips, 2);
   assert.equal(s.vehicles, 1);
-  assert.equal(s.payable, 300);
-  assert.equal(s.held, 700);
-  assert.equal(s.settledOwed, 500);
-  assert.equal(s.payable + s.held + s.settledOwed, s.total);
+  // ONE figure: the balance of each trip, nothing split off (owner, Dec 2026)
+  for (const k of ["payable", "held", "settledOwed", "pouch", "check", "notPayable"]) assert.equal(s[k], undefined, k + " must not exist");
+});
+t("statement rows carry the full balance and whether the trip is settled", () => {
+  const s = employeeStatement(trips, "e1");
+  assert.deepEqual(s.rows.map(r => [r.lrNo, r.balance, r.settled]), [["L1", 1000, false], ["L2", 500, true]]);
+  for (const r of s.rows) for (const k of ["payable", "held", "settledOwed"]) assert.equal(r[k], undefined);
 });
 t("statement for an employee with nothing owed is empty", () => { const s = employeeStatement(trips, "zz"); assert.equal(s.total, 0); assert.equal(s.rows.length, 0); });
 t("statement rows are oldest first", () => assert.deepEqual(employeeStatement(trips, "e1").rows.map(r => r.lrNo), ["L1", "L2"]));
@@ -35,7 +38,10 @@ t("statement html lists every LR, the total, history, and escapes the name", () 
   const h = statementHtml(st, { empName: "A<b>&Co", company: "M Yantra", date: "28/10/2026", history: [{ date: "2026-10-27", total: 1200, trips: 2 }] });
   assert.ok(h.includes("L1") && h.includes("L2") && !h.includes("L3") && !h.includes("L4"));
   assert.ok(h.includes("₹1,500"));
+  assert.ok(!/Payable now|Not payable yet|Pouch held|Marked settled but still owed|Check payments/.test(h), "no split wording");
+  assert.ok(h.includes("Open") && h.includes("Settled"));
   assert.ok(h.includes("A&lt;b&gt;&amp;Co") && !h.includes("A<b>"));
   assert.ok(h.includes("2026-10-27") && h.includes("₹1,200"));
 });
+
 console.log(n + " tests passed");
