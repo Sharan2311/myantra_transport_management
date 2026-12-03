@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { employeeLoanBook, resolveEmpId, employeesForTruck } from "../src/emp_loans_logic.js";
+import { employeeLoanBook, tripEmployeeFor, resolveEmpId, employeesForTruck } from "../src/emp_loans_logic.js";
 let n = 0; const t = (name, fn) => { fn(); n++; console.log("ok -", name); };
 const emps = [{ id: "E1", name: "A", linkedTrucks: ["ka16c8506"] }, { id: "E2", name: "B", linkedTrucks: ["KA28AA9259", "KA99X1"] }, { id: "E3", name: "C", linkedTrucks: ["KA99X1"] }];
 const v1 = { id: "v1", truckNo: "KA16C8506", loan: 50000, loanTxns: [
@@ -68,4 +68,20 @@ console.log(n + " tests passed");
   assert.equal(b.byEmp.E2.loans.balance, 0);   // linked opening entry stays oldest, repaid first
   assert.equal(b.byEmp.E1.loans.balance, 100);
   console.log("ok - linked opening entry stays oldest");
+}
+{
+  const v = { id: "v8", truckNo: "KA99X1", loan: 900, loanTxns: [] };
+  const trips = [
+    { truckNo: "ka99x1", date: "2026-01-01", assignedEmpId: "E2" }, { truckNo: "KA99X1", date: "2026-01-05", assignedEmpId: "E2" },
+    { truckNo: "KA99X1", date: "2026-02-01", assignedEmpId: "E3" }, { truckNo: "KA99X1", date: "2026-03-01", assignedEmpId: "GONE" }, { truckNo: "OTHER", date: "2026-04-01", assignedEmpId: "E2" }];
+  assert.equal(tripEmployeeFor(trips, emps, "KA99X1"), "E3");           // most recent valid trip wins over more trips
+  const b = employeeLoanBook([v], emps, trips);
+  assert.equal(b.byEmp.E3.loans.balance, 900);
+  assert.equal(b.byEmp.E3.loans.items[0].viaTrips, true);
+  assert.equal(employeeLoanBook([v], emps, []).unlinked.loanBalance, 900);   // no trips -> still not linked
+  // explicit link and single linked-truck employee still beat the trips rule
+  assert.equal(employeeLoanBook([{ ...v, loanTxns: [{ id: "g", type: "given", date: "2026-01-01", amount: 900, empId: "E2" }] }], emps, trips).byEmp.E2.loans.balance, 900);
+  const v9 = { id: "v9", truckNo: "KA16C8506", loan: 50, loanTxns: [] };
+  assert.equal(employeeLoanBook([v9], emps, [{ truckNo: "KA16C8506", date: "2026-05-01", assignedEmpId: "E3" }]).byEmp.E1.loans.balance, 50);
+  console.log("ok - trips rule: most recent trip's employee, after explicit and linked-truck");
 }
