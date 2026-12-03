@@ -24094,13 +24094,13 @@ The loan recovery will auto-fill on the next trip for each affected vehicle.`);
 // Read-only view built by emp_loans_logic.js. Owner/manager pick an employee; an employee_self login
 // sees only their own. "Not linked" money is shown to the owner with a Link button — linking only sets
 // empId on an entry (or adds one "opening balance" entry); the vehicle's stored loan/shortage is never changed.
-function EmpLoans({vehicles, setVehicles, employees, user, log}) {
+function EmpLoans({vehicles, setVehicles, employees, trips, user, log}) {
   const roles = (user?.role||"").split(",").map(r=>r.trim());
   const isOwner = roles.includes("owner");
   const selfOnly = roles.includes("employee_self") && !isOwner && !roles.includes("manager");
   const fmt = n => Number(n||0).toLocaleString("en-IN",{minimumFractionDigits:0,maximumFractionDigits:0});
   const fmtD = d => { if(!d) return "—"; const [y,m,dy]=String(d).split("-"); return dy?`${dy}-${m}-${y}`:d; };
-  const book = React.useMemo(()=>employeeLoanBook(vehicles, employees), [vehicles, employees]);
+  const book = React.useMemo(()=>employeeLoanBook(vehicles, employees, trips), [vehicles, employees, trips]);
   const emps = (employees||[]).filter(e=>!selfOnly || e.id===user?.assignedEmployeeId);
   const [sel, setSel] = useState("");
   const [kind, setKind] = useState("loans");
@@ -24147,7 +24147,7 @@ function EmpLoans({vehicles, setVehicles, employees, user, log}) {
               <div style={{fontWeight:800,color:i.balance>0.5?C.orange:C.green}}>{i.balance>0.5?`₹${fmt(i.balance)} due`:"Cleared"}</div>
             </div>
             <div style={{fontSize:11,color:C.muted,marginTop:3}}>
-              {i.kind==="opening"?"Opening balance (no dated entry)":fmtD(i.date)}{i.kind==="loan"?" · from diesel overpayment":""}{i.note&&i.kind!=="opening"?` · ${i.note}`:""}
+              {i.kind==="opening"?"Opening balance (no dated entry)":fmtD(i.date)}{i.kind==="loan"?" · from diesel overpayment":""}{i.viaTrips?" · matched from this truck's trips":""}{i.note&&i.kind!=="opening"?` · ${i.note}`:""}
             </div>
             <div style={{fontSize:12,marginTop:4}}>Given ₹{fmt(i.amount)} · Recovered ₹{fmt(i.recovered)}</div>
           </div>
@@ -24158,7 +24158,7 @@ function EmpLoans({vehicles, setVehicles, employees, user, log}) {
       {isOwner && unl.length>0 && (
         <div style={{...card,border:`1.5px dashed ${C.orange}`}}>
           <div style={{fontWeight:800,color:C.orange,fontSize:13}}>Not linked to any employee · ₹{fmt(book.unlinked.loanBalance+book.unlinked.shortageBalance)}</div>
-          <div style={{fontSize:11,color:C.muted,margin:"3px 0 8px"}}>Pick the employee to move it into his tab. Totals on the vehicle do not change.</div>
+          <div style={{fontSize:11,color:C.muted,margin:"3px 0 8px"}}>No employee on the entry, none linked to the truck, and no trip with an employee. Pick one to move it into his tab. Totals on the vehicle do not change.</div>
           {unl.map((c,k)=>(
             <div key={k} style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,padding:"6px 0",borderTop:k?`1px solid ${C.border}`:"none"}}>
               <div style={{fontSize:12}}>🚛 {c.truckNo} · {c.field==="loans"?"Loan":"Shortage"}{c.kind==="opening"?" opening":""}{c.lrNo?` · LR ${c.lrNo}`:""}<br/><span style={{color:C.muted}}>₹{fmt(c.balance)} due{c.date?` · ${fmtD(c.date)}`:""}</span></div>
