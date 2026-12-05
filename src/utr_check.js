@@ -42,3 +42,33 @@ export const verifyUtr = async ({ utr, required = false, known = [], lookup, own
   }
   return checkUtr({ utr, required, known: earlier, also: remote, lookupFailed });
 };
+
+// Not an exact duplicate, but looks like one — a payment-screenshot reader can drop or change a digit.
+//  • "near-utr": same length or one digit more/less, and at most ONE character differs (references of 8+ characters only);
+//  • "same-amount": a different reference, but the rows of one earlier reference add up to this amount, same day,
+//    to the same payee (names compared with spaces/case ignored, either containing the other).
+const within1 = (a, b) => {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  if (a.length === b.length) return a.slice(i + 1) === b.slice(i + 1);
+  return a.length > b.length ? a.slice(i + 1) === b.slice(i) : b.slice(i + 1) === a.slice(i);
+};
+const nm = (x) => String(x || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+export const similarPayment = (payments, { utr, amount, paidTo, date } = {}) => {
+  const k = normalizeUtr(utr);
+  const groups = new Map();
+  for (const p of payments || []) {
+    const pk = normalizeUtr(p && p.utr); if (!pk) continue;
+    (groups.get(pk) || groups.set(pk, []).get(pk)).push(p);
+  }
+  const mk = (kind, rows) => ({ kind, rows, total: Math.round(rows.reduce((s, r) => s + (+r.amount || 0), 0) * 100) / 100 });
+  if (k.length >= 8) for (const [pk, rows] of groups) if (pk !== k && pk.length >= 8 && within1(k, pk)) return mk("near-utr", rows);
+  const a = +amount || 0, n = nm(paidTo);
+  if (a > 0 && n && date) for (const [pk, rows] of groups) {
+    if (pk === k) continue;
+    const t = mk("same-amount", rows);
+    const rn = nm(rows[0].paidTo);
+    if (Math.abs(t.total - a) < 0.5 && rows.every((r) => r.date === date) && rn && (rn.includes(n) || n.includes(rn))) return t;
+  }
+  return null;
+};
