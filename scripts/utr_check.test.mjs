@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { normalizeUtr, findDuplicateUtr, utrLikePattern, checkUtr, verifyUtr } from "../src/utr_check.js";
+import { normalizeUtr, findDuplicateUtr, utrLikePattern, checkUtr, verifyUtr, similarPayment } from "../src/utr_check.js";
 let n = 0; const t = (name, fn) => { fn(); n++; console.log("ok -", name); };
 
 t("normalizeUtr ignores case and every kind of space", () => {
@@ -70,5 +70,28 @@ await tA("verifyUtr: the entry's own earlier rows (unconfirmed retry) are not a 
 await tA("verifyUtr: blank is fine unless required", async () => {
   assert.deepEqual(await verifyUtr({ utr: "", known: [], lookup: async () => [] }), { ok: true });
   assert.equal((await verifyUtr({ utr: "", required: true, known: [], lookup: async () => [] })).reason, "blank");
+});
+const rows = [
+  { id: "a", utr: "HDFCH01453962893", amount: 6264, date: "2026-12-05", paidTo: "Kolkunda WasimAkram", lrNo: "SKLC4715" },
+  { id: "b", utr: "HDFCH01453962893", amount: 342, date: "2026-12-05", paidTo: "Kolkunda WasimAkram", lrNo: "SKLC4719" },
+  { id: "c", utr: "HDFCH01453962893", amount: 400, date: "2026-12-05", paidTo: "Kolkunda WasimAkram", lrNo: "SKLC4720" },
+  { id: "d", utr: "HDFCH0145396280", amount: 8000, date: "2026-12-05", paidTo: "TULSIRAM NAYAK", lrNo: "SKLC4711" } ];
+t("similarPayment: scanner dropped the last digit -> near UTR", () => {
+  const r = similarPayment(rows, { utr: "HDFCH0145396289", amount: 7006, paidTo: "WASIMAKRAM", date: "2026-12-05" });
+  assert.equal(r.kind, "near-utr"); assert.equal(r.rows.length, 3); assert.equal(r.total, 7006);
+});
+t("similarPayment: one wrong digit, same length, is near too", () => assert.equal(similarPayment(rows, { utr: "HDFCH01453962898", amount: 1 }).kind, "near-utr"));
+t("similarPayment: a different UTR but same total, payee and day -> same money", () => {
+  const r = similarPayment(rows, { utr: "BB54N1796", amount: 7006, paidTo: "WASIMAKRAM", date: "2026-12-05" });
+  assert.equal(r.kind, "same-amount"); assert.equal(r.total, 7006);
+});
+t("similarPayment: unrelated payment, different payee or day -> nothing", () => {
+  assert.equal(similarPayment(rows, { utr: "XYZ99999999", amount: 7006, paidTo: "SOMEONE ELSE", date: "2026-12-05" }), null);
+  assert.equal(similarPayment(rows, { utr: "XYZ99999999", amount: 7006, paidTo: "WASIMAKRAM", date: "2026-12-06" }), null);
+  assert.equal(similarPayment(rows, { utr: "", amount: 0 }), null);
+});
+t("similarPayment: an exact UTR is not 'similar' (that is the duplicate check's job); short refs are never fuzzy", () => {
+  assert.equal(similarPayment(rows, { utr: "HDFCH01453962893", amount: 1 }), null);
+  assert.equal(similarPayment([{ id: "z", utr: "A1B2", amount: 5 }], { utr: "A1B3", amount: 1 }), null);
 });
 console.log(n + " tests passed");

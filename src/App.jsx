@@ -19,7 +19,7 @@ let _drFormId = null;
 let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
-import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr } from "./utr_check.js";
+import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr, similarPayment } from "./utr_check.js";
 import { includeInByEmployee, employeeStatement, statementHtml } from "./byemp_logic.js";
 import { employeeLoanBook, emptyBook, groupByOwner, loanReportHtml } from "./emp_loans_logic.js";
 import { draftStatus, searchAdvices } from "./advice_mail.js";
@@ -31439,6 +31439,17 @@ This will auto-recover in the next trip.`);
           const dupPay = chk.dup;
           alert(`🚫 Already Recorded\n\nUTR ${scannedUtr} was already saved on ${dupPay.date||"—"} for LR ${dupPay.lrNo||"—"} (${dupPay.truckNo||"—"}).\n\nThis payment is already in the system. Do not save again.`);
           return; // don't open the sheet at all
+        }
+        // The reader can drop or change a digit, so the scanned reference may not match exactly. Look for a
+        // reference one character away, or the same total to the same payee the same day. Recent payments only.
+        const sim = similarPayment(driverPays, {utr:scannedUtr, amount:data.amount, paidTo:data.paidTo, date:data.paymentDate});
+        if(sim) {
+          const why = sim.kind==="near-utr"
+            ? `The scanned reference ${scannedUtr} is almost the same as ${sim.rows[0].utr}`
+            : `A payment of ₹${fmt(sim.total)} to the same payee on the same day was already saved (reference ${sim.rows[0].utr})`;
+          const lrs = sim.rows.map(r=>r.lrNo).filter(Boolean).join(", ");
+          const go = window.confirm(`⚠ This may already be recorded\n\n${why}\nSaved on ${sim.rows[0].date||"—"} for LR ${lrs||"—"} (₹${fmt(sim.total)}).\n\nOK = open it anyway.\nCancel = stop, it is probably the same payment.`);
+          if(!go) return;
         }
       }
       // Always open split sheet — handles both single and multi-LR
