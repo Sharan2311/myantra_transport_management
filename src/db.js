@@ -301,12 +301,14 @@ const driverPayFromDB = r => ({
   amount: +r.amount, utr: r.utr, date: r.date, notes: r.notes,
   paidTo: r.paid_to||'',
   createdBy: r.created_by, createdAt: r.created_at,
+  ...(r.save_id ? { saveId: r.save_id } : {}),
 })
 const driverPayToDB = p => ({
   id: p.id, trip_id: p.tripId, truck_no: p.truckNo, lr_no: p.lrNo,
   amount: p.amount, utr: p.utr, date: p.date, notes: p.notes,
   paid_to: p.paidTo||'',
   created_by: p.createdBy, created_at: p.createdAt,
+  ...(p.saveId ? { save_id: p.saveId } : {}),   // never blank out a stored save id
 })
 
 const expenseFromDB = r => ({
@@ -665,6 +667,12 @@ export const DB = {
 
   getDriverPays:   () => fetchRecent('mye_driver_payments', driverPayFromDB, 'date'),
   saveDriverPay:   p  => upsertOne('mye_driver_payments', driverPayToDB, p),
+  // All lines of one payment save in a single statement: the database accepts all of them or none.
+  saveDriverPayBatch: async (list) => {
+    if (!list?.length) return
+    const { error } = await supabase.from('mye_driver_payments').upsert(list.map(driverPayToDB), { onConflict: 'id' })
+    if (error) throw error
+  },
   deleteDriverPay: id => deleteOne('mye_driver_payments', id),
   // Every saved payment with this reference (case / spaces ignored) — straight from the database, not the screen's
   // (recent-only) list. Throws if the lookup fails: the caller must then NOT save.
