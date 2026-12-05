@@ -24126,7 +24126,7 @@ function EmpLoans({vehicles, setVehicles, employees, trips, user, log}) {
     w.document.close();
   };
   const link = (c, field, empId) => {
-    if(!empId) return;
+    if(!isOwner || !empId) return; // read-only for everyone but the owner
     const veh = (vehicles||[]).find(v=>v.id===c.vehicleId); if(!veh) return;
     const key = field==="loans" ? "loanTxns" : "shortageTxns";
     let list = veh[key]||[];
