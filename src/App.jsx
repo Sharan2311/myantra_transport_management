@@ -24116,7 +24116,7 @@ function EmpLoans({vehicles, setVehicles, employees, trips, user, log}) {
     const w = window.open("","_blank");
     if(!w){ alert("Allow pop-ups to download the report."); return; }
     const empName = (employees||[]).find(e=>e.id===cur)?.name||"";
-    w.document.write(loanReportHtml({company:(RC.companyName||""), empName, date:today(), title, loans:pick("loans"), shortages:pick("shortages")}).replace("</body>","<script>window.onload=function(){window.print();}</script></body>"));
+    w.document.write(loanReportHtml({company:(RC.companyName||""), logo:RC.logoSrc, empName, date:today(), title, loans:pick("loans"), shortages:pick("shortages")}).replace("</body>","<script>window.onload=function(){window.print();}</script></body>"));
     w.document.close();
   };
   const link = (c, field, empId) => {
