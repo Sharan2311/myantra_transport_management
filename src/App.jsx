@@ -19,7 +19,7 @@ let _drFormId = null;
 let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
-import { checkUtr, findDuplicateUtr } from "./utr_check.js";
+import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr } from "./utr_check.js";
 import { includeInByEmployee, employeeStatement, statementHtml } from "./byemp_logic.js";
 import { employeeLoanBook, emptyBook, groupByOwner, loanReportHtml } from "./emp_loans_logic.js";
 import { draftStatus, searchAdvices } from "./advice_mail.js";
@@ -31161,6 +31161,21 @@ This will auto-recover in the next trip.`);
       alert("ℹ This payment had been saved after all. It was not added again — check the trip.");
       return null;
     }
+    // Every ordinary save (typed, scanned, split) is checked against the database too, not just the recent list.
+    // Pay Selected checks before it gets here and passes resume:true.
+    if(!resume) {
+      const ownIds = new Set(attempt===pending ? attempt.rows.map(r=>r.id) : []);
+      const utrs = [...new Set(lines.map(l=>normalizeUtr(l.utr)).filter(Boolean))];
+      for(const u of utrs) {
+        const raw = lines.find(l=>normalizeUtr(l.utr)===u).utr.trim();
+        const chk = await verifyUtr({ utr: raw, known: driverPays, ownIds, lookup: DB.findDriverPaysByUtr });
+        if(!chk.ok) {
+          if(chk.reason==="lookup") { log("UTR CHECK FAILED", raw); alert(`🚫 Could not check UTR ${raw}\n\nThe database could not be reached to make sure this reference was not already used. Check your connection and try again. Nothing was saved.`); }
+          else alert(`🚫 Duplicate UTR\n\nUTR ${raw} was already recorded on ${chk.dup.date||"—"} for LR ${chk.dup.lrNo||"—"}.\nThis payment is already in the system — nothing was saved.`);
+          return null;
+        }
+      }
+    }
     savingPayRef.current = true; setSavingPay(true);
     try {
       const r = await saveThenApply({
@@ -31417,8 +31432,11 @@ This will auto-recover in the next trip.`);
       // ── UTR duplicate check before opening sheet ──────────────────────────
       const scannedUtr = (data.referenceNo||"").trim();
       if(scannedUtr) {
-        const dupPay = (driverPays||[]).find(p=>(p.utr||"").trim()===scannedUtr);
-        if(dupPay) {
+        // Case/space-insensitive, and against the database, not only the recent list. If the database cannot
+        // be reached the sheet still opens: the save re-checks and refuses an unchecked UTR.
+        const chk = await verifyUtr({ utr: scannedUtr, known: driverPays, lookup: DB.findDriverPaysByUtr });
+        if(!chk.ok && chk.reason==="duplicate") {
+          const dupPay = chk.dup;
           alert(`🚫 Already Recorded\n\nUTR ${scannedUtr} was already saved on ${dupPay.date||"—"} for LR ${dupPay.lrNo||"—"} (${dupPay.truckNo||"—"}).\n\nThis payment is already in the system. Do not save again.`);
           return; // don't open the sheet at all
         }

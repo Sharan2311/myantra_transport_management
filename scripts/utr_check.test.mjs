@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { normalizeUtr, findDuplicateUtr, utrLikePattern, checkUtr } from "../src/utr_check.js";
+import { normalizeUtr, findDuplicateUtr, utrLikePattern, checkUtr, verifyUtr } from "../src/utr_check.js";
 let n = 0; const t = (name, fn) => { fn(); n++; console.log("ok -", name); };
 
 t("normalizeUtr ignores case and every kind of space", () => {
@@ -47,4 +47,28 @@ t("checkUtr: lookup failure is its own refusal (the save must not go ahead unche
   assert.deepEqual(checkUtr({ utr: "A1", required: true, known: [], lookupFailed: true }), { ok: false, reason: "lookup" });
 });
 t("checkUtr: blank not required and lookup failed does not matter (nothing to check)", () => assert.deepEqual(checkUtr({ utr: "", required: false, known: [], lookupFailed: true }), { ok: true }));
+const tA = async (name, fn) => { await fn(); n++; console.log("ok -", name); };
+const saved = [{ id: "p1", utr: "HDFCH01453962893", date: "2026-12-05", lrNo: "SKLC4715" }];
+await tA("verifyUtr: in the screen list -> duplicate, database not even asked", async () => {
+  let asked = 0;
+  const r = await verifyUtr({ utr: "hdfch0145 3962893", known: saved, lookup: async () => { asked++; return []; } });
+  assert.equal(r.ok, false); assert.equal(r.reason, "duplicate"); assert.equal(asked, 0);
+});
+await tA("verifyUtr: missing from the screen list but in the database -> duplicate", async () => {
+  const r = await verifyUtr({ utr: "HDFCH01453962893", known: [], lookup: async () => saved });
+  assert.equal(r.reason, "duplicate"); assert.equal(r.dup.lrNo, "SKLC4715");
+});
+await tA("verifyUtr: new reference -> ok", async () => assert.deepEqual(await verifyUtr({ utr: "HDFCH0000", known: saved, lookup: async () => [] }), { ok: true }));
+await tA("verifyUtr: database error -> refused, never saved unchecked", async () => {
+  const r = await verifyUtr({ utr: "X1", known: [], lookup: async () => { throw new Error("offline"); } });
+  assert.deepEqual([r.ok, r.reason], [false, "lookup"]);
+});
+await tA("verifyUtr: the entry's own earlier rows (unconfirmed retry) are not a duplicate", async () => {
+  const r = await verifyUtr({ utr: "HDFCH01453962893", known: saved, ownIds: new Set(["p1"]), lookup: async () => saved });
+  assert.deepEqual(r, { ok: true });
+});
+await tA("verifyUtr: blank is fine unless required", async () => {
+  assert.deepEqual(await verifyUtr({ utr: "", known: [], lookup: async () => [] }), { ok: true });
+  assert.equal((await verifyUtr({ utr: "", required: true, known: [], lookup: async () => [] })).reason, "blank");
+});
 console.log(n + " tests passed");
