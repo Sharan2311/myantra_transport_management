@@ -95,8 +95,8 @@ console.log(n + " tests passed");
   const book = employeeLoanBook(vs, [{ id: "E1", name: "A", linkedTrucks: ["T1", "T2", "T3"] }]);
   const items = book.byEmp.E1.loans.items;
   const first = items.find((i) => i.txnId === "1");
-  assert.deepEqual(first.recs, [{ date: "2026-03-01", lrNo: "L9", amount: 100 }]);       // one recovery split across two loans
-  assert.deepEqual(items.find((i) => i.txnId === "2").recs, [{ date: "2026-03-01", lrNo: "L9", amount: 50 }, { date: "2026-03-05", lrNo: "", amount: 20 }]);
+  assert.deepEqual(first.recs.map(({ date, lrNo, amount }) => ({ date, lrNo, amount })), [{ date: "2026-03-01", lrNo: "L9", amount: 100 }]);       // one recovery split across two loans
+  assert.deepEqual(items.find((i) => i.txnId === "2").recs.map(({ date, lrNo, amount }) => ({ date, lrNo, amount })), [{ date: "2026-03-01", lrNo: "L9", amount: 50 }, { date: "2026-03-05", lrNo: "", amount: 20 }]);
   assert.equal(book.byEmp.E1.loans.recovered, 170);
   const g = groupByOwner(items);
   assert.deepEqual(g.map((o) => [o.owner, o.balance]), [["Suresh", 500], ["Ravi", 180]]);  // most due first, name trimmed
@@ -106,7 +106,10 @@ console.log(n + " tests passed");
   assert.equal(ravi.vehicles[0].items.length, 2);
   const html = loanReportHtml({ company: "Co", empName: "A", date: "d", title: "Ravi", loans: ravi.vehicles });
   assert.ok(html.includes("T1") && html.includes("T2") && html.includes("L9") && html.includes("₹180"));
-  assert.equal((html.match(/<h3>T1/g) || []).length, 1);
+  assert.ok(html.includes("<img") === false && loanReportHtml({ logo: "data:x", loans: ravi.vehicles }).includes('class="logo"'));
+  assert.ok(html.includes("01 Jan 2026") && html.includes("viewport") && html.includes("TOTAL GIVEN") && html.includes("Loan Disbursements (3)"));
+  assert.equal((html.match(/L9/g) || []).length, 1);                  // split recovery shown once
+  assert.ok(html.includes("₹150"));                                    // 100 + 50 summed
   assert.ok(loanReportHtml({ loans: [], shortages: [] }).includes("Nothing recorded"));
   assert.ok(loanReportHtml({ title: "<b>x</b>", loans: [] }).includes("&lt;b&gt;"));
   console.log("ok - recoveries traced to loans; grouped by owner then vehicle; report html");

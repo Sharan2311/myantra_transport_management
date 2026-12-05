@@ -39,7 +39,7 @@ const ledgerOf = (veh, employees, tripEmp, { stored, txns, giveTypes, recType })
     .filter(({ t }) => giveTypes.includes(t.type))
     .sort((a, b) => (b.t.opening ? 1 : 0) - (a.t.opening ? 1 : 0) || String(a.t.date || "").localeCompare(String(b.t.date || "")) || a.i - b.i)
     .map(({ t }) => ({
-      kind: t.type, txnId: t.id, date: t.date || "", lrNo: t.lrNo || "", note: t.note || "",
+      kind: t.type, txnId: t.id, date: t.date || "", lrNo: t.lrNo || "", note: t.note || "", ref: t.ref || "", accountName: t.accountName || "",
       amount: num(t.amount), empId: resolveEmpId(t, veh, employees, tripEmp), explicitEmp: !!t.empId, viaTrips: !t.empId && employeesForTruck(employees, veh?.truckNo).length !== 1 && !!tripEmp,
     }));
   const entrySum = gives.reduce((s, c) => s + c.amount, 0);
@@ -54,7 +54,7 @@ const ledgerOf = (veh, employees, tripEmp, { stored, txns, giveTypes, recType })
     .map((t, i) => ({ t, i }))
     .filter(({ t }) => t.type === recType)
     .sort((a, b) => String(a.t.date || "").localeCompare(String(b.t.date || "")) || a.i - b.i)
-    .map(({ t }) => ({ date: t.date || "", lrNo: t.lrNo || "", left: num(t.amount) }));
+    .map(({ t }) => ({ date: t.date || "", lrNo: t.lrNo || "", ref: t.ref || "", note: t.note || "", left: num(t.amount) }));
   let ri = 0;
   const out = chunks.map((c) => {
     let need = c.amount;
@@ -63,7 +63,7 @@ const ledgerOf = (veh, employees, tripEmp, { stored, txns, giveTypes, recType })
       const r = recs[ri];
       if (r.left <= 0.004) { ri++; continue; }
       const use = Math.min(r.left, need);
-      got.push({ date: r.date, lrNo: r.lrNo, amount: r2(use) });
+      got.push({ date: r.date, lrNo: r.lrNo, ref: r.ref, note: r.note, amount: r2(use) });
       r.left = r2(r.left - use); need = r2(need - use);
     }
     const rec = r2(got.reduce((a, g) => a + g.amount, 0));
@@ -125,30 +125,53 @@ export const groupByOwner = (items) => {
 
 const esc = (x) => String(x ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const inr = (n) => "₹" + Math.round(num(n)).toLocaleString("en-IN");
-const dmy = (d) => { if (!d) return "—"; const [y, m, dy] = String(d).split("-"); return dy ? `${dy}-${m}-${y}` : d; };
+const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const dmy = (d) => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(d || "")); return m ? `${m[3]} ${MON[+m[2] - 1]} ${m[1]}` : (d || "—"); };
 
-// loans / shortages: arrays of vehicle groups (from groupByOwner(...).vehicles) for ONE owner or ONE vehicle.
-export const loanReportHtml = ({ company = "", empName = "", date = "", title = "", loans = [], shortages = [] } = {}) => {
+// Same look as the vehicle-card "Loan Report": logo header, three KPI boxes, blue-headed tables.
+// loans / shortages: vehicle groups (from groupByOwner(...).vehicles) for ONE owner or ONE vehicle.
+export const loanReportHtml = ({ company = "", logo = "", empName = "", date = "", title = "", loans = [], shortages = [] } = {}) => {
   const tot = (a) => a.reduce((s, v) => ({ given: s.given + v.given, recovered: s.recovered + v.recovered, balance: s.balance + v.balance }), { given: 0, recovered: 0, balance: 0 });
-  const sect = (label, groups) => {
+  const kpi = (t) => `<div style="margin-bottom:14px"><div class="kpi"><div class="kv" style="color:#dc2626">${inr(t.given)}</div><div class="kl">TOTAL GIVEN</div></div><div class="kpi"><div class="kv" style="color:#15803d">${inr(t.recovered)}</div><div class="kl">RECOVERED</div></div><div class="kpi"><div class="kv" style="color:${t.balance > 0.5 ? "#dc2626" : "#15803d"}">${inr(t.balance)}</div><div class="kl">BALANCE</div></div></div>`;
+  const table = (head, rows) => `<div class="wrap"><table><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr>${rows.join("")}</table></div>`;
+  const sect = (word, groups) => {
     if (!groups.length) return "";
-    const t = tot(groups);
-    const per = groups.map((v) => {
-      const gives = [...v.items].sort((a, b) => String(b.date).localeCompare(String(a.date)));
-      const recs = v.items.flatMap((c) => c.recs).sort((a, b) => String(b.date).localeCompare(String(a.date)));
-      return `<h3>${esc(v.truckNo)} — ${v.balance > 0.5 ? "due " + inr(v.balance) : "cleared"}</h3>
-<table><tr><th>${label} given</th><th>LR</th><th class="n">Amount</th><th class="n">Recovered</th><th class="n">Balance</th></tr>
-${gives.map((c) => `<tr><td>${c.kind === "opening" ? "Opening balance" : esc(dmy(c.date))}</td><td>${esc(c.lrNo || "—")}</td><td class="n">${inr(c.amount)}</td><td class="n">${inr(c.recovered)}</td><td class="n">${inr(c.balance)}</td></tr>`).join("")}
-<tr><th colspan="2">Total</th><th class="n">${inr(v.given)}</th><th class="n">${inr(v.recovered)}</th><th class="n">${inr(v.balance)}</th></tr></table>
-${recs.length ? `<table><tr><th>Recovered on</th><th>LR</th><th class="n">Amount</th></tr>${recs.map((r) => `<tr><td>${esc(dmy(r.date))}</td><td>${esc(r.lrNo || "—")}</td><td class="n">${inr(r.amount)}</td></tr>`).join("")}</table>` : ""}`;
-    }).join("");
-    return `<h2>${label}s</h2><div class="box">Given <b>${inr(t.given)}</b> · Recovered <b>${inr(t.recovered)}</b> · Balance to recover <b>${inr(t.balance)}</b></div>${per}`;
+    const items = groups.flatMap((v) => v.items).sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    // one row per recovery: a recovery that repaid two loans is shown once, summed
+    const merged = new Map();
+    for (const c of items) for (const r of c.recs) {
+      const k = [c.vehicleId, r.date, r.lrNo, r.ref].join("|");
+      const m = merged.get(k) || { ...r, amount: 0, truckNo: c.truckNo };
+      m.amount += r.amount; merged.set(k, m);
+    }
+    const recs = [...merged.values()].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const givenRows = items.map((c) => `<tr><td>${c.kind === "opening" ? "Opening balance" : esc(dmy(c.date))}</td><td style="font-weight:700;color:#dc2626">${inr(c.amount)}</td>${word === "Loan" ? `<td>${esc(c.ref || "—")}</td><td>${esc(c.accountName || "—")}</td>` : `<td>${esc(c.lrNo || "—")}</td>`}<td>${esc(c.truckNo)}</td><td>${esc(c.note || "—")}</td></tr>`);
+    const recRows = recs.map((r) => `<tr><td>${esc(dmy(r.date))}</td><td style="font-weight:700;color:#15803d">${inr(r.amount)}</td><td>${esc(r.lrNo || "—")}</td><td>${esc(r.ref || "—")}</td><td>${esc(r.truckNo)}</td><td>${esc(r.note || "—")}</td></tr>`);
+    const byVeh = groups.map((v) => `<tr><td>${esc(v.truckNo)}</td><td>${inr(v.given)}</td><td>${inr(v.recovered)}</td><td style="font-weight:700;color:${v.balance > 0.5 ? "#dc2626" : "#15803d"}">${inr(v.balance)}</td></tr>`);
+    return `<h2>${word === "Loan" ? "Vehicle Loans" : "Shortages"} — summary</h2>${kpi(tot(groups))}
+${groups.length > 1 ? table(["Vehicle", "Given", "Recovered", "Balance"], byVeh) : ""}
+<h2>${word} ${word === "Loan" ? "Disbursements" : "Entries"} (${items.length})</h2>
+${table(word === "Loan" ? ["Date", "Amount", "Reference", "Account Credited", "Vehicle", "Note"] : ["Date", "Amount", "LR No", "Vehicle", "Note"], givenRows)}
+<h2>${word} Recoveries (${recs.length})</h2>
+${recs.length ? table(["Date", "Amount", "LR No", "Reference", "Vehicle", "Note"], recRows) : "<p style='color:#999;font-style:italic'>No recoveries recorded.</p>"}`;
   };
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(title)} — Loan report</title>
-<style>body{font-family:Arial,sans-serif;font-size:12px;color:#111;padding:20px}h1{font-size:18px;margin:0}h2{font-size:15px;margin:18px 0 4px}h3{font-size:13px;margin:14px 0 4px}table{border-collapse:collapse;width:100%;margin-top:6px}th,td{border:1px solid #ccc;padding:5px 7px;text-align:left}th{background:#f3f3f3}.n{text-align:right}.box{background:#f6f6f6;border:1px solid #ddd;padding:8px;margin-top:6px}</style></head><body>
-<h1>${esc(company)} — Loan &amp; shortage report</h1>
-<div>${esc(title)} · through ${esc(empName)} · as on ${esc(date)}</div>
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Loan Report — ${esc(title)}</title><style>
+body{font-family:Arial,sans-serif;font-size:11px;margin:20px}
+h2{font-size:14px;margin:16px 0 6px;border-bottom:2px solid #eee;padding-bottom:4px}
+.wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;margin-bottom:10px}
+th{background:#1565c0;color:#fff;padding:5px 8px;font-size:10px;text-align:left}
+td{padding:5px 8px;border-bottom:1px solid #eee;font-size:11px}td:first-child{white-space:nowrap}
+.header{display:flex;align-items:center;gap:12px;margin-bottom:10px;padding-bottom:8px;border-bottom:2px solid #1565c0}
+img.logo{width:48px;height:48px;border-radius:8px;object-fit:cover}
+.kpi{display:inline-block;border:1px solid #ddd;border-radius:6px;padding:8px 10px;margin:3px;text-align:center;min-width:96px}
+.kv{font-size:15px;font-weight:800}.kl{font-size:9px;color:#888;margin-top:2px}
+@media print{*{-webkit-print-color-adjust:exact!important}}
+</style></head><body>
+<div class="header">${logo ? `<img src="${esc(logo)}" class="logo" alt=""/>` : ""}<div>
+<div style="font-size:7px;text-transform:uppercase;letter-spacing:2px;color:#1565c0;font-weight:700">${esc(company)}</div>
+<div style="font-size:18px;font-weight:800">Loan Report — ${esc(title)}</div>
+<div style="font-size:10px;color:#888">Through ${esc(empName)} · Generated ${esc(dmy(date))}</div></div></div>
 ${sect("Loan", loans)}${sect("Shortage", shortages)}
-${!loans.length && !shortages.length ? "<p>Nothing recorded.</p>" : ""}
+${!loans.length && !shortages.length ? "<p style='color:#999;font-style:italic'>Nothing recorded.</p>" : ""}
 </body></html>`;
 };
