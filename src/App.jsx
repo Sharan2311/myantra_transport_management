@@ -20,7 +20,7 @@ import { isImportable, runPool } from "./drive_multi.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
 import { checkUtr, findDuplicateUtr } from "./utr_check.js";
 import { includeInByEmployee, employeeStatement, statementHtml } from "./byemp_logic.js";
-import { employeeLoanBook, emptyBook } from "./emp_loans_logic.js";
+import { employeeLoanBook, emptyBook, groupByOwner, loanReportHtml } from "./emp_loans_logic.js";
 import { draftStatus, searchAdvices } from "./advice_mail.js";
 import { checkInvoiceLine, extraDeductionItems, splitShortage, appInvoiceTotals, holdsByInvoice, cleanAdvices } from "./advice_check.js";
 import { restrictToSelection, diCat, tripHasCategory, followupByVehicle, followupHtml } from "./di_category.js";
@@ -24114,7 +24114,17 @@ function EmpLoans({vehicles, setVehicles, employees, trips, user, log}) {
   const cur = sel && emps.some(e=>e.id===sel) ? sel : (emps.find(e=>(book.byEmp[e.id]?.loans.balance||0)+(book.byEmp[e.id]?.shortages.balance||0)>0)||emps[0])?.id;
   const eb = (cur && book.byEmp[cur]) || emptyBook();
   const part = eb[kind];
-  const rows = part.items.filter(i=>showAll || i.balance>0.5);
+  const [open, setOpen] = useState({});
+  const groups = groupByOwner(part.items).map(o=>({...o, vehicles:o.vehicles.filter(v=>showAll||v.balance>0.5)})).filter(o=>o.vehicles.length>0);
+  // Report = loans AND shortages of that owner (or that one vehicle) through this employee.
+  const report = (ownerName, title, vehicleId) => {
+    const pick = (field) => (groupByOwner(eb[field].items).find(o=>o.owner===ownerName)?.vehicles||[]).filter(v=>!vehicleId||v.vehicleId===vehicleId);
+    const w = window.open("","_blank");
+    if(!w){ alert("Allow pop-ups to download the report."); return; }
+    const empName = (employees||[]).find(e=>e.id===cur)?.name||"";
+    w.document.write(loanReportHtml({company:(RC.companyName||""), empName, date:today(), title, loans:pick("loans"), shortages:pick("shortages")}).replace("</body>","<script>window.onload=function(){window.print();}</script></body>"));
+    w.document.close();
+  };
   const link = (c, field, empId) => {
     if(!empId) return;
     const veh = (vehicles||[]).find(v=>v.id===c.vehicleId); if(!veh) return;
@@ -24145,21 +24155,52 @@ function EmpLoans({vehicles, setVehicles, employees, trips, user, log}) {
         </div>
         <PillBar items={[{id:"loans",label:`Vehicle loans · ₹${fmt(eb.loans.balance)}`,color:C.blue},{id:"shortages",label:`Shortages · ₹${fmt(eb.shortages.balance)}`,color:C.red}]} active={kind} onSelect={setKind} />
         <div style={{color:C.muted,fontSize:11}}>Recoveries repay the oldest {kind==="loans"?"loan":"shortage"} on each vehicle first.</div>
-        {rows.length===0 && <div style={{...card,color:C.muted,textAlign:"center"}}>{part.items.length?"Nothing left to recover.":`No ${kind==="loans"?"loans":"shortages"} linked to this employee.`}</div>}
-        {rows.map((i,k)=>(
-          <div key={(i.txnId||"open")+i.vehicleId+k} style={{...card,borderLeft:`3px solid ${i.balance>0.5?C.orange:C.green}`}}>
-            <div style={{display:"flex",justifyContent:"space-between",gap:8}}>
-              <div style={{fontWeight:800,fontSize:13}}>🚛 {i.truckNo}{i.lrNo?` · LR ${i.lrNo}`:""}</div>
-              <div style={{fontWeight:800,color:i.balance>0.5?C.orange:C.green}}>{i.balance>0.5?`₹${fmt(i.balance)} due`:"Cleared"}</div>
+        {groups.length===0 && <div style={{...card,color:C.muted,textAlign:"center"}}>{part.items.length?"Nothing left to recover.":`No ${kind==="loans"?"loans":"shortages"} linked to this employee.`}</div>}
+        {groups.map(o=>(
+          <div key={o.owner||"_"} style={{...card,padding:0,overflow:"hidden"}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,padding:"10px 12px",background:C.bg}}>
+              <div>
+                <div style={{fontWeight:800,fontSize:14}}>{o.owner||"Owner name not set"}</div>
+                <div style={{fontSize:11,color:C.muted}}>{o.vehicles.length} vehicle{o.vehicles.length===1?"":"s"} · given ₹{fmt(o.given)} · recovered ₹{fmt(o.recovered)}</div>
+              </div>
+              <div style={{textAlign:"right"}}>
+                <div style={{fontWeight:900,color:o.balance>0.5?C.orange:C.green,fontSize:14}}>{o.balance>0.5?`₹${fmt(o.balance)} due`:"Cleared"}</div>
+                <button onClick={()=>report(o.owner, o.owner||"Owner name not set")} style={{marginTop:4,background:"#0d9488",color:"#fff",border:"none",borderRadius:6,fontSize:11,fontWeight:700,padding:"4px 8px",cursor:"pointer"}}>⬇ Report</button>
+              </div>
             </div>
-            <div style={{fontSize:11,color:C.muted,marginTop:3}}>
-              {i.kind==="opening"?"Opening balance (no dated entry)":fmtD(i.date)}{i.kind==="loan"?" · from diesel overpayment":""}{i.viaTrips?" · matched from this truck's trips":""}{i.note&&i.kind!=="opening"?` · ${i.note}`:""}
-            </div>
-            <div style={{fontSize:12,marginTop:4}}>Given ₹{fmt(i.amount)} · Recovered ₹{fmt(i.recovered)}</div>
+            {o.vehicles.map(v=>{
+              const isOpen = !!open[v.vehicleId];
+              const pct = v.given>0 ? Math.min(100,Math.round(v.recovered/v.given*100)) : 0;
+              return (
+                <div key={v.vehicleId} style={{borderTop:`1px solid ${C.border}`,padding:"10px 12px"}}>
+                  <div onClick={()=>setOpen(p=>({...p,[v.vehicleId]:!p[v.vehicleId]}))} style={{cursor:"pointer"}}>
+                    <div style={{display:"flex",justifyContent:"space-between",gap:8}}>
+                      <div style={{fontWeight:800,fontSize:13}}>🚛 {v.truckNo} <span style={{color:C.muted,fontWeight:600,fontSize:11}}>{isOpen?"▲":"▼"} {v.items.length} {kind==="loans"?"loan":"shortage"}{v.items.length===1?"":"s"}</span></div>
+                      <div style={{fontWeight:800,color:v.balance>0.5?C.orange:C.green,fontSize:13}}>{v.balance>0.5?`₹${fmt(v.balance)} due`:"Cleared"}</div>
+                    </div>
+                    <div style={{height:5,background:C.border,borderRadius:3,margin:"6px 0 4px"}}><div style={{height:5,width:pct+"%",background:C.green,borderRadius:3}}/></div>
+                    <div style={{fontSize:11,color:C.muted}}>Given ₹{fmt(v.given)} · Recovered ₹{fmt(v.recovered)} ({pct}%)</div>
+                  </div>
+                  {isOpen && (
+                    <div style={{marginTop:8}}>
+                      {[...v.items].sort((x,y)=>String(y.date).localeCompare(String(x.date))).map((i,k)=>(
+                        <div key={(i.txnId||"open")+k} style={{display:"flex",justifyContent:"space-between",gap:8,fontSize:12,padding:"5px 0",borderTop:k?`1px dashed ${C.border}`:"none"}}>
+                          <div>{i.kind==="opening"?"Opening balance":fmtD(i.date)}{i.lrNo?` · LR ${i.lrNo}`:""}{i.kind==="loan"?" · diesel overpayment":""}{i.viaTrips?" · matched from trips":""}
+                            <div style={{color:C.muted,fontSize:11}}>Given ₹{fmt(i.amount)} · Recovered ₹{fmt(i.recovered)}</div></div>
+                          <div style={{fontWeight:700,color:i.balance>0.5?C.orange:C.green,whiteSpace:"nowrap"}}>{i.balance>0.5?`₹${fmt(i.balance)}`:"✓"}</div>
+                        </div>
+                      ))}
+                      <button onClick={()=>report(o.owner, v.truckNo, v.vehicleId)} style={{marginTop:6,background:"none",border:`1px solid ${C.border}`,color:C.blue,borderRadius:6,fontSize:11,fontWeight:700,padding:"4px 8px",cursor:"pointer"}}>⬇ Report for {v.truckNo} only</button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         ))}
-        {part.items.length>rows.length && <button onClick={()=>setShowAll(true)} style={{background:"none",border:"none",color:C.blue,fontSize:12,cursor:"pointer"}}>Show {part.items.length-rows.length} cleared</button>}
-        {showAll && <button onClick={()=>setShowAll(false)} style={{background:"none",border:"none",color:C.blue,fontSize:12,cursor:"pointer"}}>Hide cleared</button>}
+        {part.items.length>0 && (part.items.some(i=>i.balance<=0.5)) && (
+          <button onClick={()=>setShowAll(x=>!x)} style={{background:"none",border:"none",color:C.blue,fontSize:12,cursor:"pointer"}}>{showAll?"Hide cleared vehicles":"Show cleared vehicles"}</button>
+        )}
       </>)}
       {isOwner && unl.length>0 && (
         <div style={{...card,border:`1.5px dashed ${C.orange}`}}>

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { employeeLoanBook, tripEmployeeFor, resolveEmpId, employeesForTruck } from "../src/emp_loans_logic.js";
+import { employeeLoanBook, tripEmployeeFor, groupByOwner, loanReportHtml, resolveEmpId, employeesForTruck } from "../src/emp_loans_logic.js";
 let n = 0; const t = (name, fn) => { fn(); n++; console.log("ok -", name); };
 const emps = [{ id: "E1", name: "A", linkedTrucks: ["ka16c8506"] }, { id: "E2", name: "B", linkedTrucks: ["KA28AA9259", "KA99X1"] }, { id: "E3", name: "C", linkedTrucks: ["KA99X1"] }];
 const v1 = { id: "v1", truckNo: "KA16C8506", loan: 50000, loanTxns: [
@@ -84,4 +84,30 @@ console.log(n + " tests passed");
   const v9 = { id: "v9", truckNo: "KA16C8506", loan: 50, loanTxns: [] };
   assert.equal(employeeLoanBook([v9], emps, [{ truckNo: "KA16C8506", date: "2026-05-01", assignedEmpId: "E3" }]).byEmp.E1.loans.balance, 50);
   console.log("ok - trips rule: most recent trip's employee, after explicit and linked-truck");
+}
+{
+  const vs = [
+    { id: "a", truckNo: "T1", ownerName: " Ravi ", loan: 300, loanTxns: [
+      { id: "1", type: "given", date: "2026-01-01", amount: 100, lrNo: "L1" }, { id: "2", type: "given", date: "2026-02-01", amount: 200 },
+      { id: "r1", type: "recovery", date: "2026-03-01", amount: 150, lrNo: "L9" }, { id: "r2", type: "recovery", date: "2026-03-05", amount: 20 }] },
+    { id: "b", truckNo: "T2", ownerName: "Ravi", loan: 50, loanTxns: [] },
+    { id: "c", truckNo: "T3", ownerName: "Suresh", loan: 500, loanTxns: [] } ];
+  const book = employeeLoanBook(vs, [{ id: "E1", name: "A", linkedTrucks: ["T1", "T2", "T3"] }]);
+  const items = book.byEmp.E1.loans.items;
+  const first = items.find((i) => i.txnId === "1");
+  assert.deepEqual(first.recs, [{ date: "2026-03-01", lrNo: "L9", amount: 100 }]);       // one recovery split across two loans
+  assert.deepEqual(items.find((i) => i.txnId === "2").recs, [{ date: "2026-03-01", lrNo: "L9", amount: 50 }, { date: "2026-03-05", lrNo: "", amount: 20 }]);
+  assert.equal(book.byEmp.E1.loans.recovered, 170);
+  const g = groupByOwner(items);
+  assert.deepEqual(g.map((o) => [o.owner, o.balance]), [["Suresh", 500], ["Ravi", 180]]);  // most due first, name trimmed
+  const ravi = g[1];
+  assert.deepEqual(ravi.vehicles.map((v) => v.truckNo), ["T1", "T2"]);
+  assert.equal(ravi.vehicles.length, 2);                                                   // each truck once
+  assert.equal(ravi.vehicles[0].items.length, 2);
+  const html = loanReportHtml({ company: "Co", empName: "A", date: "d", title: "Ravi", loans: ravi.vehicles });
+  assert.ok(html.includes("T1") && html.includes("T2") && html.includes("L9") && html.includes("₹180"));
+  assert.equal((html.match(/<h3>T1/g) || []).length, 1);
+  assert.ok(loanReportHtml({ loans: [], shortages: [] }).includes("Nothing recorded"));
+  assert.ok(loanReportHtml({ title: "<b>x</b>", loans: [] }).includes("&lt;b&gt;"));
+  console.log("ok - recoveries traced to loans; grouped by owner then vehicle; report html");
 }
