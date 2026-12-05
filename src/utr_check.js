@@ -31,3 +31,14 @@ export const checkUtr = ({ utr, required = false, known = [], also = [], lookupF
   if (lookupFailed) return { ok: false, reason: "lookup" };
   return { ok: true };
 };
+
+// The one check every payment-recording path uses: the screen's list first, then the database (the screen list
+// only holds recent payments). `ownIds` = rows of this same entry from an unconfirmed earlier try.
+export const verifyUtr = async ({ utr, required = false, known = [], lookup, ownIds = new Set() }) => {
+  const earlier = (known || []).filter((p) => !ownIds.has(p.id));
+  let remote = [], lookupFailed = false;
+  if (normalizeUtr(utr) && !findDuplicateUtr(earlier, utr)) {
+    try { remote = ((await lookup(utr)) || []).filter((p) => !ownIds.has(p.id)); } catch (e) { lookupFailed = true; }
+  }
+  return checkUtr({ utr, required, known: earlier, also: remote, lookupFailed });
+};
