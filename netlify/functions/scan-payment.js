@@ -55,7 +55,19 @@ const reconcileReference = (full, refRead) => {
   return { ok: true, referenceNo: String(full.referenceNo).trim() };
 };
 
-const MODELS = ["claude-sonnet-5-5", "claude-haiku-4-5-20251001"]; // stronger first; Haiku only if the first is not available
+const CHEAP_MODEL = "claude-haiku-4-5-20251001";
+const STRONG_MODEL = "claude-sonnet-5-5"; // only asked when the two cheap reads disagree
+
+// Tie-break: the strong read of the reference must pass its own checks AND equal one of the two cheap reads.
+// -> { ok:true, referenceNo } | { ok:false, why }
+const arbitrateReference = (full, cheapRef, strongRef) => {
+  if (!strongRef) return { ok: false, why: "the tie-break read failed" };
+  const self = reconcileReference({ referenceNo: strongRef.referenceNo }, strongRef);
+  if (!self.ok) return { ok: false, why: "tie-break read unclear: " + self.why };
+  const s = normRef(strongRef.referenceNo);
+  if (s === normRef(full && full.referenceNo) || s === normRef(cheapRef && cheapRef.referenceNo)) return { ok: true, referenceNo: String(strongRef.referenceNo).trim() };
+  return { ok: false, why: "three reads disagree" };
+};
 
 const askModel = async (apiKey, model, base64, mediaType, text) => {
   let response, data;
@@ -92,6 +104,7 @@ const costOf = (data, model) => {
 };
 
 exports.reconcileReference = reconcileReference;
+exports.arbitrateReference = arbitrateReference;
 
 exports.handler = async (event) => {
   if (event.httpMethod !== "POST") {
@@ -109,22 +122,12 @@ exports.handler = async (event) => {
       return { statusCode: 400, body: JSON.stringify({ error: "No image data provided" }) };
     }
 
-    let full, refCall, usedModel = "", _costInr = 0;
-    for (const model of MODELS) {
-      const [a, b] = await Promise.all([
-        askModel(apiKey, model, base64, mediaType, PAYMENT_PROMPT),
-        askModel(apiKey, model, base64, mediaType, REF_PROMPT),
-      ]);
-      _costInr += costOf(a.data, model) + costOf(b.data, model);
-      const modelRejected = [400, 403, 404].includes(a.response.status) && /model/i.test(JSON.stringify(a.data && a.data.error || ""));
-      if (modelRejected && model !== MODELS[MODELS.length - 1]) {
-        console.error(`[scan-payment] model ${model} not usable: ${JSON.stringify(a.data.error)} — trying the next`);
-        continue;
-      }
-      full = a; refCall = b; usedModel = model;
-      break;
-    }
-    console.log(`[scan-payment] model ${usedModel} | cost ~₹${_costInr}`);
+    const [full, refCall] = await Promise.all([
+      askModel(apiKey, CHEAP_MODEL, base64, mediaType, PAYMENT_PROMPT),
+      askModel(apiKey, CHEAP_MODEL, base64, mediaType, REF_PROMPT),
+    ]);
+    let _costInr = costOf(full.data, CHEAP_MODEL) + costOf(refCall.data, CHEAP_MODEL);
+    let usedModel = CHEAP_MODEL;
 
     if (full.response.status === 529) {
       return { statusCode: 503, body: JSON.stringify({ error: "Anthropic API is busy. Please try again in a moment." }) };
@@ -151,8 +154,16 @@ exports.handler = async (event) => {
     }
 
     // The reference number is what duplicate detection depends on: it must be read the same way twice.
+    // Only when the two cheap reads disagree is the stronger model asked, once, to break the tie.
     const refRead = refCall && refCall.response.ok ? parseJson(refCall.data) : null;
-    const rec = reconcileReference(parsed, refRead);
+    let rec = reconcileReference(parsed, refRead);
+    if (!rec.ok) {
+      console.log("[scan-payment] cheap reads disagree (" + rec.why + ") — asking " + STRONG_MODEL);
+      const strong = await askModel(apiKey, STRONG_MODEL, base64, mediaType, REF_PROMPT);
+      _costInr += costOf(strong.data, STRONG_MODEL);
+      usedModel = STRONG_MODEL;
+      rec = arbitrateReference(parsed, refRead, strong.response.ok ? parseJson(strong.data) : null);
+    }
     if (!rec.ok) {
       console.error("[scan-payment] reference not trusted:", rec.why);
       return { statusCode: 200, body: JSON.stringify({ error: "Could not read the reference number reliably (" + rec.why + "). Please type it in manually." }) };
