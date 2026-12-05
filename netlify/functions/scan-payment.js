@@ -30,6 +30,69 @@ Return ONLY this JSON:
   "narration": null
 }`;
 
+// Second, independent read of ONLY the reference number, spelled out character by character. The two reads must
+// agree exactly; if they do not, the scan is refused ("fill manually") rather than trusting a possibly wrong digit.
+const REF_PROMPT = `This is an HDFC Bank payment confirmation screenshot.
+Find the line labelled "Reference Number" (NOT "HDFC Transaction ID"). Read it slowly, one character at a time, and
+count the characters. Do not skip, merge or add any character. If it is not clearly visible return null.
+Return ONLY this JSON: {"referenceNo": "<value or null>", "characters": ["H","D","F","C","H", ...], "count": <number>}`;
+
+const normRef = (x) => String(x == null ? "" : x).replace(/\s+/g, "").toUpperCase();
+
+// -> { ok:true, referenceNo } | { ok:false, why }
+const reconcileReference = (full, refRead) => {
+  const a = normRef(full && full.referenceNo);
+  if (!a) return { ok: false, why: "referenceNo not read" };
+  if (!refRead) return { ok: false, why: "second read of the reference failed" };
+  const b = normRef(refRead.referenceNo);
+  if (!b) return { ok: false, why: "second read of the reference found nothing" };
+  if (a !== b) return { ok: false, why: `two reads disagree (${a} vs ${b})` };
+  if (Array.isArray(refRead.characters) && refRead.characters.length) {
+    const spelled = normRef(refRead.characters.join(""));
+    if (spelled !== a) return { ok: false, why: `spelled-out reference differs (${spelled} vs ${a})` };
+  }
+  if (refRead.count != null && Number(refRead.count) !== a.length) return { ok: false, why: `character count ${refRead.count} does not match ${a.length}` };
+  return { ok: true, referenceNo: String(full.referenceNo).trim() };
+};
+
+const MODELS = ["claude-sonnet-5-5", "claude-haiku-4-5-20251001"]; // stronger first; Haiku only if the first is not available
+
+const askModel = async (apiKey, model, base64, mediaType, text) => {
+  let response, data;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise(r => setTimeout(r, attempt * 2000));
+    response = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({
+        model, max_tokens: 1024,
+        messages: [{ role: "user", content: [
+          { type: "image", source: { type: "base64", media_type: mediaType || "image/jpeg", data: base64 } },
+          { type: "text", text }
+        ] }]
+      }),
+    });
+    data = await response.json();
+    if (response.status !== 529) break;
+    console.log(`[scan-payment] Overloaded (529), attempt ${attempt + 1}/3, retrying...`);
+  }
+  return { response, data };
+};
+
+const parseJson = (data) => {
+  const text = (data && data.content || []).find(b => b.type === "text")?.text || "";
+  try { return JSON.parse(text.replace(/```json|```/g, "").trim()); } catch (e) { return null; }
+};
+
+const costOf = (data, model) => {
+  if (!data || !data.usage) return 0;
+  const haiku = /haiku/.test(model);
+  const costUSD = (data.usage.input_tokens * (haiku ? 0.80 : 3.00) + data.usage.output_tokens * (haiku ? 4.00 : 15.00)) / 1_000_000;
+  return +(costUSD * 84).toFixed(4);
+};
+
+exports.reconcileReference = reconcileReference;
+
 exports.handler = async (event) => {
   if (event.httpMethod !== "POST") {
     return { statusCode: 405, body: "Method Not Allowed" };
@@ -42,84 +105,39 @@ exports.handler = async (event) => {
     if (!apiKey) {
       return { statusCode: 500, body: JSON.stringify({ error: "ANTHROPIC_API_KEY not set" }) };
     }
-
     if (!base64) {
       return { statusCode: 400, body: JSON.stringify({ error: "No image data provided" }) };
     }
 
-    // Retry up to 3 times on Anthropic 529 Overloaded
-    let response, data;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (attempt > 0) await new Promise(r => setTimeout(r, attempt * 2000)); // 2s, 4s backoff
-      response = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": apiKey,
-          "anthropic-version": "2023-06-01",
-        },
-        body: JSON.stringify({
-          model: "claude-haiku-4-5-20251001",
-          max_tokens: 1024,
-          messages: [{
-            role: "user",
-            content: [
-              {
-                type: "image",
-                source: { type: "base64", media_type: mediaType || "image/jpeg", data: base64 }
-              },
-              { type: "text", text: PAYMENT_PROMPT }
-            ]
-          }]
-        }),
-      });
-      data = await response.json();
-      if (response.status !== 529) break; // Not overloaded, proceed
-      console.log(`[scan-payment] Overloaded (529), attempt ${attempt+1}/3, retrying...`);
+    let full, refCall, usedModel = "", _costInr = 0;
+    for (const model of MODELS) {
+      const [a, b] = await Promise.all([
+        askModel(apiKey, model, base64, mediaType, PAYMENT_PROMPT),
+        askModel(apiKey, model, base64, mediaType, REF_PROMPT),
+      ]);
+      _costInr += costOf(a.data, model) + costOf(b.data, model);
+      const modelRejected = [400, 403, 404].includes(a.response.status) && /model/i.test(JSON.stringify(a.data && a.data.error || ""));
+      if (modelRejected && model !== MODELS[MODELS.length - 1]) {
+        console.error(`[scan-payment] model ${model} not usable: ${JSON.stringify(a.data.error)} — trying the next`);
+        continue;
+      }
+      full = a; refCall = b; usedModel = model;
+      break;
     }
-    if (response.status === 529) {
+    console.log(`[scan-payment] model ${usedModel} | cost ~₹${_costInr}`);
+
+    if (full.response.status === 529) {
       return { statusCode: 503, body: JSON.stringify({ error: "Anthropic API is busy. Please try again in a moment." }) };
     }
-
-    // Calculate actual cost from token usage and include in response
-    let _costInr = 0;
-    if (data.usage) {
-      const { input_tokens, output_tokens } = data.usage;
-      const costUSD = (input_tokens * 0.80 + output_tokens * 4.00) / 1_000_000;
-      _costInr = +(costUSD * 84).toFixed(4);
-      console.log(`[scan-payment] tokens: ${input_tokens} in / ${output_tokens} out | cost: $${costUSD.toFixed(6)} (~₹${_costInr})`);
-    }
-
-
-    // ── Token usage log — check Netlify function logs for per-scan cost ──
-    if (data.usage) {
-      const { input_tokens, output_tokens } = data.usage;
-      const costUSD = (input_tokens * 0.80 + output_tokens * 4.00) / 1_000_000;
-      const costINR = costUSD * 84;
-      console.log(`[scan-payment] tokens: ${input_tokens} in / ${output_tokens} out | cost: $${costUSD.toFixed(6)} (~₹${costINR.toFixed(4)})`);
-    }
-
-    if (!response.ok || data.error) {
-      const errMsg = data.error?.message || JSON.stringify(data.error) || `API ${response.status}`;
+    if (!full.response.ok || full.data.error) {
+      const errMsg = full.data.error?.message || JSON.stringify(full.data.error) || `API ${full.response.status}`;
       console.error("scan-payment API error:", errMsg);
-      return {
-        statusCode: 200,
-        body: JSON.stringify({ error: "Anthropic API error: " + errMsg })
-      };
+      return { statusCode: 200, body: JSON.stringify({ error: "Anthropic API error: " + errMsg }) };
     }
 
-    const text = (data.content || []).find(b => b.type === "text")?.text || "";
-    const clean = text.replace(/```json|```/g, "").trim();
-
-    let parsed;
-    try {
-      parsed = JSON.parse(clean);
-    } catch(e) {
-      console.error("scan-payment parse error:", clean.slice(0, 500));
-      return {
-        statusCode: 200,
-        body: JSON.stringify({ error: "Could not parse AI response. Raw: " + clean.slice(0, 200) })
-      };
+    const parsed = parseJson(full.data);
+    if (!parsed) {
+      return { statusCode: 200, body: JSON.stringify({ error: "Could not parse AI response." }) };
     }
 
     // Strict validation — all critical fields must be extracted
@@ -128,17 +146,21 @@ exports.handler = async (event) => {
     if (!parsed.paidTo || !String(parsed.paidTo).trim()) missing.push("paidTo");
     if (!parsed.referenceNo || !String(parsed.referenceNo).trim()) missing.push("referenceNo");
     if (!parsed.paymentDate || !String(parsed.paymentDate).trim()) missing.push("paymentDate");
-
     if (missing.length > 0) {
-      return {
-        statusCode: 200,
-        body: JSON.stringify({ error: "Could not read: " + missing.join(", ") + ". Please fill manually." })
-      };
+      return { statusCode: 200, body: JSON.stringify({ error: "Could not read: " + missing.join(", ") + ". Please fill manually." }) };
     }
+
+    // The reference number is what duplicate detection depends on: it must be read the same way twice.
+    const refRead = refCall && refCall.response.ok ? parseJson(refCall.data) : null;
+    const rec = reconcileReference(parsed, refRead);
+    if (!rec.ok) {
+      console.error("[scan-payment] reference not trusted:", rec.why);
+      return { statusCode: 200, body: JSON.stringify({ error: "Could not read the reference number reliably (" + rec.why + "). Please type it in manually." }) };
+    }
+    parsed.referenceNo = rec.referenceNo;
 
     // Clean up — trim strings
     if (parsed.paidTo)          parsed.paidTo          = String(parsed.paidTo).trim();
-    if (parsed.referenceNo)     parsed.referenceNo     = String(parsed.referenceNo).trim();
     if (parsed.transactionId)   parsed.transactionId   = String(parsed.transactionId).trim();
     if (parsed.paidBy)          parsed.paidBy          = String(parsed.paidBy).trim();
 
@@ -147,13 +169,10 @@ exports.handler = async (event) => {
       ? parsed.lrNumbers.map(lr => String(lr).trim().toUpperCase()).filter(lr => lr.length > 0)
       : [];
 
-    parsed._costInr = _costInr;
+    parsed._costInr = +_costInr.toFixed(4);
     parsed._scanType = "payment_scan";
-    return {
-      statusCode: 200,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(parsed)
-    };
+    parsed._model = usedModel;
+    return { statusCode: 200, headers: { "Content-Type": "application/json" }, body: JSON.stringify(parsed) };
 
   } catch (error) {
     console.error("scan-payment error:", error);
