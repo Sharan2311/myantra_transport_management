@@ -3,6 +3,7 @@ import { tonnageByBlock } from "./tonnage_logic.js";
 import { shareFile } from "./share_file.js";
 import { groupRequestsByDay, hasBill } from "./diesel_by_day.js";
 import { matchBatch, confirmUpdate, attachUpdate, pumpNameMatches, dieselOf, deleteBlockReason, defaultRequestPick, withCorrectedAmount, groupBillsByVehicle, groupCandidates, groupCheck, groupable, knownTruck, truckSuggestions, withCorrectedVehicle, editNote } from "./bill_match.js";
+import { buildSave, savedAfterAll, saveThenApply } from "./save_payments.js";
 import { retryNet, bytesToBase64, settleAfterNetFail } from "./net_retry.js";
 import { startDiag, deviceInfo } from "./form_diag.js";
 import { stamp, addedLabel } from "./txn_stamp.js";
@@ -2534,6 +2535,9 @@ function AppMain() {
     });
   };
 
+  // Rows the database has ALREADY accepted: only put them on screen (dbSetDriverPays would write them again).
+  const addSavedDriverPays = (rows) => setDriverPays(prev => [...(prev||[]).filter(x=>!rows.some(r=>r.id===x.id)), ...rows]);
+
   const dbSetExpenses = (updater) => {
     setExpenses(prev => {
       const next = typeof updater === "function" ? updater(prev) : updater;
@@ -2666,7 +2670,7 @@ function AppMain() {
     pumpPayments, setPumpPayments:dbSetPumpPayments,
     dieselRequests, setDieselRequests:dbSetDieselRequests, dieselRequestsReady: rDR,
     settings:settings||{tafalPerTrip:300}, setSettings:dbSetSettings,
-    driverPays, setDriverPays:dbSetDriverPays, reloadDriverPays,
+    driverPays, setDriverPays:dbSetDriverPays, addSavedDriverPays, reloadDriverPays,
     expenses, setExpenses:dbSetExpenses,
     gstReleases, setGstReleases:dbSetGstReleases,
     cashTransfers, setCashTransfers:dbSetCashTransfers,
@@ -30711,7 +30715,7 @@ function PaySelectedSheet({ init, onSave, onCancel }) {
   );
 }
 
-function DriverPayments({trips, setTrips, fyTrips, driverPays, setDriverPays, vehicles, setVehicles, employees, setEmployees, cashTransfers, setCashTransfers, paymentRequests=[], setPaymentRequests, indents=[], dieselRequests=[], setDieselRequests, settings, user, log, viewOnly=false, setTab}) {
+function DriverPayments({trips, setTrips, fyTrips, driverPays, setDriverPays, addSavedDriverPays, vehicles, setVehicles, employees, setEmployees, cashTransfers, setCashTransfers, paymentRequests=[], setPaymentRequests, indents=[], dieselRequests=[], setDieselRequests, settings, user, log, viewOnly=false, setTab}) {
   const [filter,    setFilter]    = useState("unpaid");
   // Party-order sub-filter + bulk "mark settled" (owner only) — for party trips
   // whose sealed invoice never arrived, where the owner already paid manually
@@ -31143,7 +31147,46 @@ This will auto-recover in the next trip.`);
     log("PAY REQUEST AUTO-DONE",`LR:${lrNo} — ${pending.length} request(s) marked done`);
   };
 
-  const savePayment = (t) => {
+  // Save-first (see save_payments.js): nothing on screen, no settle, no request closed and no advice until the
+  // database has accepted every line. Returns the saved rows, or null when nothing may be acted on.
+  const pendingSaveRef = React.useRef(null);   // an attempt that could not be confirmed
+  const savingPayRef = React.useRef(false);
+  const [savingPay, setSavingPay] = useState(false);
+  const commitPayments = async ({lines, apply, resume=false, extraNote=""}) => {
+    if(savingPayRef.current) return null;      // a second tap while the first is still saving
+    const pending = pendingSaveRef.current;
+    const attempt = buildSave(lines, {createdBy:user.username, createdAt:nowTs()}, pending);
+    if(!resume && savedAfterAll(attempt, pending, driverPays)) {
+      pendingSaveRef.current = null;
+      alert("ℹ This payment had been saved after all. It was not added again — check the trip.");
+      return null;
+    }
+    savingPayRef.current = true; setSavingPay(true);
+    try {
+      const r = await saveThenApply({
+        rows: attempt.rows,
+        saveBatch: rows => DB.saveDriverPayBatch(rows),
+        apply: rows => {
+          pendingSaveRef.current = null;
+          addSavedDriverPays(rows);
+          rows.forEach(p=>log("DRIVER PAYMENT", `LR:${p.lrNo} ${p.truckNo} — ${fmt(p.amount)} UTR:${p.utr}`));
+          apply && apply(rows);
+        },
+      });
+      if(!r.ok) {
+        pendingSaveRef.current = r.reason==="failed" ? attempt : null;
+        saveFail("Driver payment:")(new Error(r.message));
+        const note = extraNote ? `\n\n${extraNote}` : "";
+        if(r.reason==="duplicate") alert(`🚫 Payment NOT saved — the database refused it\n\n${r.message}\n\nNo trip was settled.${note}`);
+        else alert(`🚫 Payment could not be confirmed\n\n${r.message}\n\nNo trip was settled. Check your connection and press save again (the same entry will not be paid twice), or reload and check.${note}`);
+        return null;
+      }
+      if(r.applyError) saveFail("Payment SAVED, but a follow-up step failed:")(new Error(r.applyError));
+      return attempt.rows;
+    } finally { savingPayRef.current = false; setSavingPay(false); }
+  };
+
+  const savePayment = async (t) => {
     // Check for duplicate UTR
     if(pf.utr) {
       const dupUtr = findDuplicateUtr(driverPays, pf.utr);
@@ -31152,15 +31195,16 @@ This will auto-recover in the next trip.`);
         return;
       }
     }
-    const p = {id:uid(), tripId:t.id, truckNo:t.truckNo, lrNo:t.lrNo,
-      amount:+pf.amount, utr:pf.utr, date:pf.date, paidTo:pf.paidTo, notes:pf.notes,
-      createdBy:user.username, createdAt:nowTs()};
-    setDriverPays(prev=>[...(prev||[]),p]);
-    DB.saveDriverPay(p).catch(saveFail("saveDriverPay error:"));
-    log("DRIVER PAYMENT",`LR:${t.lrNo} ${t.truckNo} — ${fmt(+pf.amount)} UTR:${pf.utr}`);
-    autoSettle(t.id, +pf.amount);
-    markRequestsDoneForLR(t.lrNo);
-    recordAdvice([p]);
+    const saved = await commitPayments({
+      lines: [{id:uid(), tripId:t.id, truckNo:t.truckNo, lrNo:t.lrNo,
+        amount:+pf.amount, utr:pf.utr, date:pf.date, paidTo:pf.paidTo, notes:pf.notes}],
+      apply: ([p]) => {
+        autoSettle(t.id, p.amount);
+        markRequestsDoneForLR(t.lrNo);
+        recordAdvice([p]);
+      },
+    });
+    if(!saved) return;
     setPaySheet(null); setPf({amount:"",utr:"",date:today(),paidTo:"",notes:""});
   };
 
@@ -31172,30 +31216,19 @@ This will auto-recover in the next trip.`);
       if(dupUtr) {
         alert(`🚫 Duplicate UTR\n\nUTR ${utrToCheck} was already recorded on ${dupUtr.date||"—"} for LR ${dupUtr.lrNo||"—"}.\nThis payment is already in the system — do not save again.`);
         setSplitSheet(null);
-        return;
+        return false;
       }
     }
-    const withMeta = payments.map(p => ({...p, paidTo:p.paidTo||"", createdBy:user.username, createdAt:nowTs()}));
-    setDriverPays(prev=>[...(prev||[]),...withMeta]);
-    for (const p of withMeta) {
-      log("DRIVER PAYMENT",`LR:${p.lrNo} ${p.truckNo} — ${fmt(p.amount)} UTR:${p.utr}`);
-      try {
-        await DB.saveDriverPay(p);
-      } catch(e) {
-        // DB unique constraint violation on UTR
-        if(e.message?.includes("unique") || e.code==="23505") {
-          setDriverPays(prev=>prev.filter(x=>!withMeta.find(m=>m.id===x.id)));
-          alert(`🚫 DB Rejected: UTR ${p.utr} already exists in database.\nThis payment was not saved.`);
-          setSplitSheet(null);
-          return;
-        }
-        throw e;
-      }
-      autoSettle(p.tripId, p.amount);
-      markRequestsDoneForLR(p.lrNo);
-    }
-    recordAdvice(withMeta);
+    const saved = await commitPayments({
+      lines: payments,
+      apply: rows => {
+        rows.forEach(p => { autoSettle(p.tripId, p.amount); markRequestsDoneForLR(p.lrNo); });
+        recordAdvice(rows);
+      },
+    });
+    if(!saved) return false;
     setSplitSheet(null);
+    return true;
   };
 
   // Owner "Pay Selected" / scan-by-employee: first take the chosen loan/shortage/
@@ -31207,12 +31240,18 @@ This will auto-recover in the next trip.`);
     // Reference (UTR) rules — see utr_check.js: case/spaces ignored, blank refused when required (By Employee),
     // checked against the screen's list AND the database; if the database cannot be checked, NOTHING is saved.
     const utrToCheck = (payments[0]?.utr||"").trim();
+    // The same entry tried again after an unconfirmed save: its own rows are not a "duplicate" and not paid before.
+    const lines = [...payments, ...(reduction?.payments||[])];
+    const pending = pendingSaveRef.current;
+    const attempt = buildSave(lines, {}, pending);
+    const ownIds = new Set(attempt===pending ? attempt.rows.map(r=>r.id) : []);
+    const earlierPays = (driverPays||[]).filter(p=>!ownIds.has(p.id));
     let remote = [], lookupFailed = false;
-    if(utrToCheck && !findDuplicateUtr(driverPays, utrToCheck)) {
-      try { remote = await DB.findDriverPaysByUtr(utrToCheck); }
+    if(utrToCheck && !findDuplicateUtr(earlierPays, utrToCheck)) {
+      try { remote = (await DB.findDriverPaysByUtr(utrToCheck)).filter(p=>!ownIds.has(p.id)); }
       catch(e) { lookupFailed = true; log("UTR CHECK FAILED", `${utrToCheck} — ${e?.message||e}`); }
     }
-    const chk = checkUtr({ utr: utrToCheck, required: requireUtr, known: driverPays, also: remote, lookupFailed });
+    const chk = checkUtr({ utr: utrToCheck, required: requireUtr, known: earlierPays, also: remote, lookupFailed });
     if(!chk.ok) {
       if(chk.reason==="blank") alert("🚫 Reference number needed\n\nEnter the UTR / reference number of this payment. Nothing was saved.");
       else if(chk.reason==="lookup") alert(`🚫 Could not check UTR ${utrToCheck}\n\nThe database could not be reached to make sure this reference was not already used. Check your connection and try again. Nothing was saved.`);
@@ -31252,23 +31291,13 @@ This will auto-recover in the next trip.`);
       }
       log("SKIP DEDUCTION", `LR:${t.lrNo||"—"} ${t.truckNo} — removed ${did.join(", ")} before payment`);
     }
-    const withMeta = payments.map(p => ({...p, paidTo:p.paidTo||"", createdBy:user.username, createdAt:nowTs()}));
-    // Part of the total may be settled against the employee's loan / wallet instead of by bank.
-    const redPays = (reduction?.payments||[]).map(p => ({...p, paidTo:p.paidTo||"", createdBy:user.username, createdAt:nowTs()}));
-    const allPays = [...withMeta, ...redPays];
-    setDriverPays(prev=>[...(prev||[]),...allPays]);
-    for(const p of allPays) {
-      log("DRIVER PAYMENT", `LR:${p.lrNo} ${p.truckNo} — ${fmt(p.amount)} UTR:${p.utr}`);
-      try { await DB.saveDriverPay(p); }
-      catch(e) {
-        if(e.message?.includes("unique") || e.code==="23505") {
-          setDriverPays(prev=>prev.filter(x=>!allPays.find(m=>m.id===x.id)));
-          alert(`🚫 DB rejected: UTR ${p.utr} already exists. Payments were not saved (any deduction edits already applied stay).`);
-          return;
-        }
-        throw e;
-      }
-    }
+    // Part of the total may be settled against the employee's loan / wallet instead of by bank: those lines are
+    // part of the same save.
+    const allPays = await commitPayments({ lines, resume: true,
+      extraNote: Object.keys(edited).length ? "The deduction edits you chose were already applied to the trips." : "" });
+    if(!allPays) return;
+    const withMeta = allPays.slice(0, payments.length);
+    const redPays = allPays.slice(payments.length);
     recordAdvice(withMeta);   // the advice lists the bank payment only
     // Loan / wallet reduction: written right after the trip payments so a failure is shown, never silent.
     if(reduction && (reduction.loan>0 || reduction.wallet>0)) {
@@ -31310,7 +31339,7 @@ This will auto-recover in the next trip.`);
       const deducts = (t.advance||0)+(t.tafal||0)+(t.dieselEstimate||0)+((t.shortage||0)*(t.givenRate||0))
         +(t.shortageRecovery||0)+(t.loanRecovery||0)+(holdPouch ? pouchHoldOf(t) : 0);
       const netDue = Math.max(0, gross - deducts);
-      const paidBefore = (driverPays||[]).filter(p=>p.tripId===tripId).reduce((a,p)=>a+(p.amount||0),0);
+      const paidBefore = earlierPays.filter(p=>p.tripId===tripId).reduce((a,p)=>a+(p.amount||0),0);
       const act = settleDecision({ netDue, paidBefore, paidNow: paidNow[tripId], wasSettled: !!t.driverSettled });
       if(act==="settle" && !t.driverSettled) {
         const done = {...t, driverSettled:true, settledBy:user.username, netPaid:netDue};
@@ -32492,7 +32521,7 @@ This will auto-recover in the next trip.`);
             <Field label="Paid To" value={pf.paidTo} onChange={pff("paidTo")} placeholder="Recipient name…" />
             <Field label="Notes" value={pf.notes} onChange={pff("notes")} placeholder="Bank name, NEFT/RTGS…" />
             <div style={{color:C.muted,fontSize:12}}>Recording as: <b style={{color:ROLES[user.role]?.color}}>{user.name}</b></div>
-            <Btn onClick={()=>savePayment(paySheet)} full color={C.green}>✓ Confirm Payment — {fmt(+pf.amount)}</Btn>
+            <Btn onClick={()=>savePayment(paySheet)} full color={C.green} loading={savingPay} disabled={savingPay}>{savingPay ? "⏳ Saving…" : <>✓ Confirm Payment — {fmt(+pf.amount)}</>}</Btn>
           </div>
         </Sheet>
       )}
@@ -32535,7 +32564,7 @@ This will auto-recover in the next trip.`);
           employees={employees||[]}
           vehicles={vehicles||[]}
           user={user}
-          onSave={async (payments) => { await saveMultiPayment(payments); setBulkSettleSheet(false); }}
+          onSave={async (payments) => { if(await saveMultiPayment(payments)) setBulkSettleSheet(false); }}
           onCancel={()=>setBulkSettleSheet(false)}
         />
       )}
