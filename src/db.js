@@ -772,6 +772,7 @@ export const DB = {
         // corrected" or "driver confirmed by phone".
         remark: r.remark||'',
         loanAdded: r.loan_added===true,
+        noAutoAttach: r.no_auto_attach===true,
         loanAddedAmount: r.loan_added_amount!=null ? +(r.loan_added_amount) : null,
         loanAddedBy: r.loan_added_by||'',
         loanAddedAt: r.loan_added_at||'',
@@ -872,6 +873,8 @@ export const DB = {
       owner_verified_at: r.ownerVerifiedAt||'',
       remark: r.remark||'',
       loan_added: r.loanAdded===true,
+      // written only when set, so saving works before the no_auto_attach column exists on a project
+      ...(r.noAutoAttach ? { no_auto_attach: true } : {}),
       loan_added_amount: r.loanAddedAmount??null,
       loan_added_by: r.loanAddedBy||null,
       loan_added_at: r.loanAddedAt||null,
