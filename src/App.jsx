@@ -37,6 +37,7 @@ import { normDI, partyGrFile, partyDocsMissing, matchInvoices, routeDroppedDocs 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { DB } from "./db.js";
 import HuskMod from "./Husk.jsx";
+import { isFreshConfirmed, pickTripForRequest, attachPatch, detachPatch } from "./diesel_autoattach.js";
 import { loadRuntimeConfig, RC, canFeature as canFeatureRC, logScan, isPaymentDue, submitPaymentProof, getPendingPayment, fetchMyInvoices } from "./runtime_config.js";
 import { initSupabase } from "./supabase.js";
 import { supabase } from "./supabase.js";
@@ -2844,6 +2845,37 @@ function AppMain() {
       clearIds.forEach(id => DB.deleteActionItem(id).catch(saveFail("deleteActionItem diesel_no_lr:")));
     }
   }, [dieselRequests, actionItems, rDR]);
+
+  // ── Auto-attach a just-confirmed diesel request to the same vehicle's latest trip that has no diesel and no driver
+  //    payment (rules + tests: diesel_autoattach.js). Owner / manager screens only; runs on every refresh, so it also
+  //    catches confirmations made on other phones. A request is tried once per session; a failure is shown, never silent.
+  const autoAttachTried = React.useRef(new Set());
+  useEffect(() => {
+    if(!user || !isOwnerOrManager(user) || !(rT && rDR && rDP)) return;
+    for(const r of (dieselRequests||[])) {
+      if(autoAttachTried.current.has(r.id) || !isFreshConfirmed(r)) continue;
+      const tr = pickTripForRequest(r, trips, driverPays);
+      if(!tr) continue;
+      autoAttachTried.current.add(r.id);
+      (async () => {
+        const {updReq, updTrip} = attachPatch(r, tr);
+        setDieselRequests(p => p.map(x => x.id===r.id ? updReq : x));
+        const ok = await saveDieselAttachSafe(setDieselRequests, r, updReq, {log, context:"auto-attach on confirm"});
+        if(!ok) return;
+        try {
+          await DB.saveTrip(updTrip);
+          setTrips(p => p.map(t => t.id===tr.id ? updTrip : t));
+          log("DIESEL AUTO-ATTACH", `Indent #${r.indentNo} (${r.truckNo}) → LR ${tr.lrNo} · ${fmt(Number(r.amount||0))} (auto, on confirm)`);
+        } catch(e) {
+          // the trip did not take the diesel: put the request back so nothing is half-attached
+          try { await DB.saveDieselRequest(r); } catch(e2) { console.error("auto-attach revert:", e2); }
+          setDieselRequests(p => p.map(x => x.id===r.id ? r : x));
+          saveFail("Diesel auto-attach (trip not saved, request restored):")(e);
+          alert(`⚠ Diesel indent #${r.indentNo} could NOT be attached to LR ${tr.lrNo}.\n\n${e.message||e}\n\nThe request is still confirmed and unattached — attach it by hand.`);
+        }
+      })();
+    }
+  }, [dieselRequests, trips, driverPays, rT, rDR, rDP, user]);
 
   if (!user) {
     if (loading) return (
@@ -8650,6 +8682,28 @@ function SealedInvoiceSheet({ trip, onMerge, onClose, embedded=false }) {
 
 // ─── TRIPS ────────────────────────────────────────────────────────────────────
 function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles, indents, setIndents, settings, tripType, user, log, driverPays, setDriverPays, employees, cashTransfers, setCashTransfers, allTripsLoaded, loadingAllTrips, loadAllTrips, dieselRequests=[], setDieselRequests, payments=[], invoiceRegistry=[], actionItems=[], setActionItems, setTab, setNavTarget}) {
+  // Owner: take a wrongly attached diesel indent off an LR. The request goes back to Confirmed and is marked
+  // never-auto-attach (so the automatic check cannot put it back); the trip loses only that indent's amount.
+  const detachDieselFromTrip = async (t, indentNo) => {
+    if(user?.role!=="owner") return;
+    const req = (dieselRequests||[]).find(r=>String(r.indentNo)===String(indentNo));
+    if(!req) { alert(`Indent #${indentNo} was not found in the diesel requests, so it cannot be detached from here.`); return; }
+    const r = detachPatch(req, t);
+    if(!r.ok) { alert(r.error); return; }
+    const paidNote = (t.driverSettled || (driverPays||[]).some(p=>p.tripId===t.id)) ? "\n\n⚠ A driver payment is already recorded on this LR — the net pay will change." : "";
+    if(!window.confirm(`Detach diesel indent #${indentNo} (${fmt(Number(req.amount||0))}) from LR ${t.lrNo||t.truckNo}?\n\nThe indent goes back to Confirmed and will not be attached automatically again.${paidNote}`)) return;
+    try {
+      await DB.saveDieselRequest(r.updReq);
+      try { await DB.saveTrip(r.updTrip); }
+      catch(e) { try { await DB.saveDieselRequest(req); } catch(e2) { console.error("detach revert:", e2); } throw e; }
+      setDieselRequests(p=>p.map(x=>x.id===req.id?r.updReq:x));
+      setTrips(p=>p.map(x=>x.id===t.id?r.updTrip:x));
+      log && log("DIESEL DETACH", `Indent #${indentNo} ← LR ${t.lrNo||t.truckNo} (owner, trip card)`);
+    } catch(e) {
+      saveFail("Diesel detach:")(e);
+      alert(`🚫 Diesel indent #${indentNo} was NOT detached.\n\n${e.message||e}\n\nNothing was changed.`);
+    }
+  };
   const isIn = tripType === "inbound";
   const ac   = isIn ? C.teal : C.accent;
 
@@ -9294,7 +9348,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
       if (origIndentNo) {
         const oldReq = (dieselRequests||[]).find(r => String(r.indentNo)===origIndentNo && r.tripId===editSheet.id);
         if (oldReq) {
-          const detached = {...oldReq, status:"confirmed", tripId:"", lrNo:""};
+          const detached = {...oldReq, status:"confirmed", tripId:"", lrNo:"", noAutoAttach:true};
           setDieselRequests(p => p.map(r => r.id===oldReq.id ? detached : r));
           DB.saveDieselRequest(detached).catch(saveFail("saveDieselRequest detach (edit save):"));
           log&&log("DIESEL DETACH", `Indent #${oldReq.indentNo} ← LR ${editSheet.lrNo} (owner edit)`);
@@ -9320,7 +9374,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
       if (origIndentNo2) {
         const oldReq2 = (dieselRequests||[]).find(r => String(r.indentNo)===origIndentNo2 && r.tripId===editSheet.id);
         if (oldReq2) {
-          const detached2 = {...oldReq2, status:"confirmed", tripId:"", lrNo:""};
+          const detached2 = {...oldReq2, status:"confirmed", tripId:"", lrNo:"", noAutoAttach:true};
           setDieselRequests(p => p.map(r => r.id===oldReq2.id ? detached2 : r));
           DB.saveDieselRequest(detached2).catch(saveFail("saveDieselRequest detach 2nd (edit save):"));
           log&&log("DIESEL DETACH (2ND)", `Indent #${oldReq2.indentNo} ← LR ${editSheet.lrNo} (owner edit)`);
@@ -10237,6 +10291,13 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
                           <Badge label={`⛽${effectiveDieselIndentNo?" #"+effectiveDieselIndentNo:""}${t.dieselIndentNo2?`+#${t.dieselIndentNo2}`:""}${displayDiesel>0?" "+fmt(displayDiesel):""}`} color={C.orange} />
                         )
                       )}
+                      {user?.role==="owner" && [t.dieselIndentNo, t.dieselIndentNo2].filter(x=>String(x||"").trim()).map(no => (
+                        <button key={"det"+no} onClick={()=>detachDieselFromTrip(t, String(no).trim())}
+                          title="Wrongly attached? Take this diesel indent off the LR (it goes back to Confirmed)"
+                          style={{background:"none",border:`1px solid ${C.red}66`,borderRadius:6,color:C.red,fontSize:10,fontWeight:700,padding:"2px 6px",cursor:"pointer"}}>
+                          ↩ Detach #{no}
+                        </button>
+                      ))}
                       {t.driverSettled   && <Badge label="✓ Settled"          color={C.green} />}
                       {t.diLines && t.diLines.length > 1 && <Badge label={t.diLines.length+" DIs"} color={C.teal} />}
                     </div>
