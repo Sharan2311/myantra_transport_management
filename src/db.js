@@ -1336,6 +1336,17 @@ const HUSK = {
 };
 export const HUSK_KEYS = Object.keys(HUSK);
 
+// Volume & Turnover report: only the husk trips, for the report tab (not the other eleven husk tables).
+export const loadHuskTripsOnly = () => withRetry(() => fetchAll(HUSK.trips.table, HUSK.trips.from));
+
+// Volume report share links (supabase/migrations/2026_12_volume_report.sql). Every failure throws so the screen shows it.
+const rpcData = async (fn, args) => { const { data, error } = await supabase.rpc(fn, args); if (error) throw error; return data; };
+export const ReportShareDB = {
+  list: async () => rpcData('mye_report_share_list'),
+  create: async (label, by) => rpcData('mye_report_share_create', { p_label: label || null, p_by: by || null }),
+  revoke: async (id) => { const ok = await rpcData('mye_report_share_revoke', { p_id: id }); if (ok !== true) throw new Error('That link was not found or is already turned off'); },
+};
+
 export const HuskDB = {
   // Loads every Husk table. A table that does not exist yet (SQL not run on this
   // project) comes back as [] and is listed in `missing`, so the screen can say so.
