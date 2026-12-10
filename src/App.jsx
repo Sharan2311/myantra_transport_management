@@ -37,6 +37,8 @@ import { normDI, partyGrFile, partyDocsMissing, matchInvoices, routeDroppedDocs 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { DB } from "./db.js";
 import HuskMod from "./Husk.jsx";
+import VolumeReport from "./VolumeReport.jsx";
+import { featureEnabled } from "./feature_gate.js";
 import { isFreshConfirmed, pickTripForRequest, attachPatch, detachPatch } from "./diesel_autoattach.js";
 import { loadRuntimeConfig, RC, canFeature as canFeatureRC, logScan, isPaymentDue, submitPaymentProof, getPendingPayment, fetchMyInvoices } from "./runtime_config.js";
 import { initSupabase } from "./supabase.js";
@@ -649,6 +651,8 @@ const FEATURE_CATALOG = [
   // Platform
   {key:"custom_branding",   label:"Custom Branding",               cat:"Platform",            plans:["enterprise"]},
   {key:"husk_manager",      label:"Husk Manager",                  cat:"Platform",            plans:["enterprise"]},
+  // Volume & Turnover report: switched on per client by a client_features row only (no plan includes it)
+  {key:"volume_report",     label:"Volume & Turnover Report",      cat:"Reports & Compliance",plans:[]},
 ];
 
 // Plan → set of enabled feature keys
@@ -711,6 +715,8 @@ const can = (user, p) => {
   if(p==="employees" && perms.has("employees_view")) return true;
   // Loans & Shortages by employee: owner/manager (see everyone) and employee_self (own only, enforced in the component)
   if(p==="empLoans" && (perms.has("vehicles") || perms.has("employees_view"))) return true;
+  // Volume & Turnover report: owner and manager only (creating share links is owner-only inside the component)
+  if(p==="volumeReport" && isOwnerOrManager(user)) return true;
   return false;
 };
 // Multi-role-aware: user.role can be a comma-separated list (e.g. an
@@ -1350,16 +1356,7 @@ function BottomNav({tab, setTab, user, trips, driverPays, vehicles, dieselReques
 }
 
 // canFeature: checks RC.features from admin DB. Falls back to plan defaults if empty.
-const canFeature = (feat) => {
-  if(!feat) return true;
-  const f = RC.features;
-  // If features are loaded from admin DB, use them
-  if(Object.keys(f).length > 0) return f[feat] === true;
-  // Fallback: use plan-based defaults when features not yet seeded
-  const plan = RC.plan || "basic";
-  const planSet = PLAN_FEATURES[plan];
-  return planSet ? planSet.has(feat) : false;
-};
+const canFeature = (feat) => featureEnabled(RC.features, RC.plan, PLAN_FEATURES, feat);
 
 const MORE_TABS = [
   {id:"unbilled_oversight", icon:"⏰",label:"Unbilled Oversight", perm:"unbilled_oversight", group:"info"},
@@ -1378,6 +1375,7 @@ const MORE_TABS = [
   {id:"vehicles",  icon:"🚛",label:"Vehicles",       perm:"vehicles",     group:"fleet",   feat:"vehicles"},
   {id:"employees", icon:"👥",label:"Employees",      perm:"employees",    group:"fleet",   feat:"employees"},
   {id:"empLoans",  icon:"🏦",label:"Loans & Shortages", perm:"empLoans",  group:"fleet",   feat:"employees"},
+  {id:"volumeReport", icon:"📊",label:"Volume Report", perm:"volumeReport", group:"info", feat:"volume_report"},
   {id:"payments",  icon:"💰",label:"Payments",        perm:"payments",   group:"finance", feat:"payment_scan"},
   {id:"expenses",  icon:"🧮",label:"Expenses",       perm:"payments",     group:"finance", feat:"expense_tracking"},
   {id:"reports",   icon:"📤",label:"Reports",        perm:"reports",      group:"info",    feat:"pdf_reports"},
@@ -3079,6 +3077,7 @@ function AppMain() {
         {tab==="vehicles"   && can(user,"vehicles")   && <Vehicles   {...sp} />}
         {tab==="employees"  && can(user,"employees")  && <Employees  {...sp} />}
         {tab==="empLoans"   && can(user,"empLoans")   && <EmpLoans   {...sp} />}
+        {tab==="volumeReport" && can(user,"volumeReport") && canFeature("volume_report") && <VolumeReport user={user} selectedFY={selectedFY} />}
         {tab==="payments"   && can(user,"payments")   && <Payments   {...sp} />}
         {tab==="driverPay"  && can(user,"driverPay") && <DriverPayments {...sp} viewOnly={!canEdit(user,"driverPay")} setTab={setTab} />}
         {tab==="expenses"   && can(user,"payments")   && <ExpensesLedger {...sp} />}
