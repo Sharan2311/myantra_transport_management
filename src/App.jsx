@@ -38,6 +38,7 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from "react"
 import { DB } from "./db.js";
 import HuskMod from "./Husk.jsx";
 import VolumeReport from "./VolumeReport.jsx";
+import { DieselReqCard, DieselOwnerTools } from "./DieselReqCard.jsx";
 import { featureEnabled } from "./feature_gate.js";
 import { isFreshConfirmed, pickTripForRequest, attachPatch, detachPatch } from "./diesel_autoattach.js";
 import { loadRuntimeConfig, RC, canFeature as canFeatureRC, logScan, isPaymentDue, submitPaymentProof, getPendingPayment, fetchMyInvoices } from "./runtime_config.js";
@@ -18542,6 +18543,14 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
     log&&log("DIESEL REQUEST → VEHICLE LOAN", `Indent #${req.indentNo} · ${req.truckNo} · ₹${amt} added to vehicle loan by ${user?.name||user?.username}`);
   };
 
+  // One card for every diesel sub-tab (see DieselReqCard.jsx) — same facts everywhere; owner gets loan + remark under it.
+  const cardDeps = {C, fmt, receiptLabel, hasBill, pumpOwedAmount};
+  const ownerTools = r => user.role==="owner"
+    ? <DieselOwnerTools r={r} C={C} fmt={fmt} pumpOwedAmount={pumpOwedAmount} canLoan={!canAddToLoan(r)}
+        draft={remarkDrafts[r.id]} setDraft={v=>setRemarkDrafts(prev=>({...prev,[r.id]:v}))}
+        onSaveRemark={()=>saveRemark(r)} onAddLoan={()=>addRequestToVehicleLoan(r)}/>
+    : null;
+
   // Owner-only delete of a diesel request from the Verify tab.
   const deleteVerifyRequest = (req) => {
     if(user?.role!=="owner") { alert("Only the owner can delete requests."); return; }
@@ -19350,21 +19359,10 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
             </div>
             {shown.length===0 && <div style={{color:C.muted,fontSize:13,padding:"18px 0",textAlign:"center"}}>Nothing here.</div>}
             {shown.map(({req,recovered,ageDays})=>(
-              <div key={req.id} style={{background:C.card,borderRadius:12,border:`1.5px solid ${recovered?C.green+"66":C.red+"66"}`,padding:12,display:"flex",flexDirection:"column",gap:4}}>
-                <div style={{display:"flex",justifyContent:"space-between",gap:8}}>
-                  <div style={{fontWeight:800,fontSize:14}}><span style={{color:C.orange}}>#{req.indentNo}</span>{" · "}{req.truckNo}</div>
-                  <div style={{fontWeight:800,fontSize:15,color:C.teal}}>₹{(pumpOwedAmount(req)||0).toLocaleString("en-IN")}</div>
-                </div>
-                <div style={{color:C.muted,fontSize:12}}>{req.date}{ageDays!=null?` · ${ageDays} day${ageDays===1?"":"s"} ago`:""}{(req.requestedBy||req.createdBy)?` · By: ${req.requestedBy||req.createdBy}`:""}{req.receiptNo?` · Receipt ${receiptLabel(req.receiptNo,req.extractedNozzle)}`:""}</div>
-                {recovered
-                  ? <div style={{color:C.green,fontSize:12,fontWeight:800}}>✓ Recovered — ₹{(req.loanAddedAmount||0).toLocaleString("en-IN")} added to vehicle loan{req.loanAddedBy?` by ${req.loanAddedBy}`:""}</div>
-                  : <div style={{color:C.red,fontSize:12,fontWeight:800}}>✗ Not recovered — diesel given, no LR attached{ageDays!=null&&ageDays>=3?` for ${ageDays} days`:""}</div>}
-                {req.remark && <div style={{color:C.muted,fontSize:11.5}}>📝 {req.remark}</div>}
-                {!recovered && (
-                  <button onClick={()=>addRequestToVehicleLoan(req)}
-                    style={{marginTop:6,padding:"7px 12px",borderRadius:8,border:`1.5px solid ${C.red}`,background:"transparent",color:C.red,fontWeight:700,fontSize:12,cursor:"pointer",alignSelf:"flex-start"}}>
-                    💰 Add ₹{(pumpOwedAmount(req)||0).toLocaleString("en-IN")} to Vehicle Loan</button>)}
-              </div>))}
+              <DieselReqCard key={req.id} r={req} pump={pumps.find(p=>p.id===req.pumpId)} {...cardDeps}>
+                {ageDays!=null && <div style={{color:C.muted,fontSize:11,marginTop:3}}>{ageDays} day{ageDays===1?"":"s"} ago{!recovered&&ageDays>=3?" — still not recovered":""}</div>}
+                {ownerTools(req)}
+              </DieselReqCard>))}
           </div>
         );
       })()}
@@ -19389,10 +19387,10 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
         return (
         <div style={{display:"flex",flexDirection:"column",gap:12}}>
           <div style={{background:C.card,borderRadius:10,padding:"10px 14px",color:C.muted,fontSize:12}}>
-            Every diesel request, day by day. Tick each one against the pump group; open requests are the ones still waiting for a bill.
+            Every diesel request, day by day. Open requests are the ones still waiting for a bill.
           </div>
           <div style={{display:"flex",gap:6}}>
-            {[["all","All"],["no_bill","No bill"],["not_checked","Not checked"],["open","Open only"]].map(([k,l])=>(
+            {[["all","All"],["no_bill","No bill"],["open","Open only"]].map(([k,l])=>(
               <button key={k} onClick={()=>setDayShow(k)}
                 style={{flex:1,padding:"6px 4px",borderRadius:8,cursor:"pointer",fontWeight:700,fontSize:11,
                   background:dayShow===k?C.teal:"transparent",border:`1.5px solid ${C.teal}`,color:dayShow===k?"#fff":C.teal}}>{l}</button>
@@ -19410,41 +19408,14 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                 <div style={{fontWeight:800,fontSize:13}}>{dayLabel(d.date)}</div>
                 <div style={{fontSize:11,color:C.muted,textAlign:"right"}}>
                   {d.count} request{d.count===1?"":"s"} · <b style={{color:C.text}}>{fmt(d.total)}</b>
-                  <br/>{d.checked} checked{d.open>0 && <span style={{color:C.orange}}> · {d.open} open</span>}{d.noBill>0 && <span style={{color:C.red}}> · {d.noBill} no bill</span>}
+                  <br/>{d.open>0 && <span style={{color:C.orange}}>{d.open} open</span>}{d.noBill>0 && <span style={{color:C.red}}> · {d.noBill} no bill</span>}
                 </div>
               </div>
-              {d.items.map(r=>{
-                const st = stChip(r);
-                const canTick = r.status==="confirmed"||r.status==="attached";
-                const amt = r.confirmedAmount!=null||r.confirmedCash!=null ? (+r.confirmedAmount||0)+(+r.confirmedCash||0) : (+r.amount||0);
-                const pump = pumps.find(p=>p.id===r.pumpId);
-                return (
-                  <div key={r.id} style={{display:"flex",alignItems:"center",gap:10,padding:"9px 14px",borderTop:`1px solid ${C.border}`}}>
-                    <div style={{flex:1,minWidth:0}}>
-                      <div style={{fontWeight:800,fontSize:13}}>#{r.indentNo} · {r.truckNo}</div>
-                      <div style={{fontSize:11,color:C.muted}}>{pump?pump.name:"—"}{r.lrNo?` · LR ${r.lrNo}`:""}</div>
-                      {r.receiptNo && <div style={{fontSize:11,color:C.text,fontWeight:700}}>🧾 Bill {receiptLabel(r.receiptNo,r.extractedNozzle)}</div>}
-                      {r.status==="confirmed" && !r.lrNo && !r.tripId && (r.loanAdded
-                        ? <div style={{marginTop:3,background:C.green+"14",border:`1px solid ${C.green}66`,borderRadius:8,padding:"4px 8px",color:C.green,fontSize:10.5,fontWeight:700,lineHeight:1.4}}>
-                            ✓ Not attached to an LR on purpose — {fmt(r.loanAddedAmount||0)} was added to the vehicle loan{r.loanAddedBy?` by ${r.loanAddedBy}`:""}. Recovered.
-                          </div>
-                        : <div style={{marginTop:3,background:C.red+"11",border:`1px solid ${C.red}66`,borderRadius:8,padding:"4px 8px",color:C.red,fontSize:10.5,fontWeight:700,lineHeight:1.4}}>
-                            ⚠ Diesel given but not attached to any LR yet — not recovered. See the “Not Attached” tab.
-                          </div>)}
-                      <div style={{fontSize:10.5,color:C.muted}}>Created {r.createdAt||"—"}{r.requestedBy?` · by ${r.requestedBy}`:""}</div>
-                    </div>
-                    <div style={{textAlign:"right"}}>
-                      <div style={{fontWeight:800,fontSize:13}}>{fmt(amt)}</div>
-                      <div style={{fontSize:10,fontWeight:700,color:st.c}}>{st.t}{!hasBill(r) && <span style={{color:C.red}}> · No bill</span>}</div>
-                    </div>
-                    {canTick
-                      ? <button onClick={()=>markOwnerVerified(r,!r.ownerVerified)} title={r.ownerVerified?"Checked - tap to undo":"Tap when you have checked it"}
-                          style={{width:30,height:30,borderRadius:8,cursor:"pointer",fontWeight:800,fontSize:15,flexShrink:0,
-                            background:r.ownerVerified?C.green:"transparent",border:`1.5px solid ${r.ownerVerified?C.green:C.border}`,color:r.ownerVerified?"#fff":C.muted}}>✓</button>
-                      : <div style={{width:30,flexShrink:0}}/>}
-                  </div>
-                );
-              })}
+              {d.items.map(r=>(
+                <div key={r.id} style={{padding:"8px 10px",borderTop:`1px solid ${C.border}`}}>
+                  <DieselReqCard r={r} pump={pumps.find(p=>p.id===r.pumpId)} {...cardDeps}>{ownerTools(r)}</DieselReqCard>
+                </div>
+              ))}
             </div>
           ))}
           {real.length>dayCount && (
@@ -19529,103 +19500,44 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
               ? Math.max(0, 7 - Math.floor((Date.now() - new Date(noLrItem.createdAt).getTime()) / 86400000))
               : null;
             return (
-              <div key={r.id} style={{background:C.card,borderRadius:12,padding:"12px 14px",
-                border:`1.5px solid ${r.ownerVerified?C.green+"66":C.border}`}}>
-                <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:10}}>
-                  <div style={{flex:1,minWidth:0}}>
-                    <div style={{fontWeight:800,fontSize:14}}>#{r.indentNo} · {r.truckNo}</div>
-                    {user.role==="owner" ? (
-                      <div style={{marginTop:2,display:"flex",alignItems:"center",gap:6}}>
-                        <select value={r.pumpId||""} onChange={e=>changeRequestPump(r, e.target.value)}
-                          style={{background:"transparent",border:`1px solid ${C.border}`,borderRadius:6,
-                            padding:"2px 6px",fontSize:12,color:C.muted,outline:"none"}}>
-                          {pumps.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
-                        </select>
-                        <span style={{color:C.muted,fontSize:12}}>· {r.date}</span>
-                      </div>
-                    ) : (
-                      <div style={{color:C.muted,fontSize:12,marginTop:2}}>{pump?.name||"—"} · {r.date}</div>
-                    )}
-                    <div style={{marginTop:6}}>
-                      {r.lrNo
-                        ? <Badge label={`LR: ${r.lrNo}`} color={C.blue} />
-                        : <Badge label="⚠ No LR Attached" color={C.orange} />}
-                    </div>
-                    <div style={{display:"flex",gap:14,marginTop:8,fontSize:12}}>
-                      <div><span style={{color:C.muted}}>Diesel</span> <b style={{color:C.text}}>{fmt(dieselAmt)}</b></div>
-                      <div><span style={{color:C.muted}}>Cash</span> <b style={{color:C.text}}>{fmt(cashAmt)}</b></div>
-                      <div><span style={{color:C.muted}}>Total</span> <b style={{color:C.teal}}>{fmt(total)}</b></div>
-                    </div>
-                    {(r.vehicleMismatch||r.pumpMismatch||r.dateMismatch) && <div style={{marginTop:6}}><Badge label="⚠ Had Mismatch" color={C.red} /></div>}
-                    {r.ownerVerified && (
-                      <div style={{color:C.green,fontSize:11,marginTop:6}}>
-                        ✓ Checked by {r.ownerVerifiedBy||"—"} · {r.ownerVerifiedAt?new Date(r.ownerVerifiedAt).toLocaleString("en-IN",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"}):""}
-                      </div>
-                    )}
-                    {/* No LR attached — owner can notify the employee, or track the countdown to auto-loan */}
-                    {!r.lrNo && user.role==="owner" && (
-                      noLrItem ? (
-                        <div style={{color:C.orange,fontSize:11,marginTop:6,fontWeight:700}}>
-                          ⏳ Employee notified — {noLrDaysLeft>0 ? `${noLrDaysLeft} day(s) left before this becomes a loan` : "loan will be applied on next check"}
-                        </div>
-                      ) : (
-                        <button onClick={()=>createNoLrActionItem(r)}
-                          style={{marginTop:8,padding:"6px 12px",borderRadius:8,border:`1.5px solid ${C.orange}`,
-                            background:"transparent",color:C.orange,fontWeight:700,fontSize:11,cursor:"pointer"}}>
-                          📨 Notify Employee — Add Vehicle & Attach
-                        </button>
-                      )
-                    )}
-                    {r.loanAdded && (
-                      <div style={{marginTop:6,background:C.orange+"18",border:`1px solid ${C.orange}66`,borderRadius:8,padding:"6px 10px",color:C.orange,fontSize:11,fontWeight:700}}>
-                        💰 ₹{(r.loanAddedAmount||0).toLocaleString("en-IN")} added to vehicle loan{r.loanAddedBy?` by ${r.loanAddedBy}`:""} · kept as confirmed, cannot be attached to an LR
-                      </div>
-                    )}
-                    {user.role==="owner" && !canAddToLoan(r) && (
-                      <button onClick={()=>addRequestToVehicleLoan(r)}
-                        style={{marginTop:8,padding:"6px 12px",borderRadius:8,border:`1.5px solid ${C.red}`,
-                          background:"transparent",color:C.red,fontWeight:700,fontSize:11,cursor:"pointer"}}>
-                        💰 Add ₹{pumpOwedAmount(r).toLocaleString("en-IN")} to Vehicle Loan
-                      </button>
-                    )}
-                    {/* Free-text remark — owner only, for anything that doesn't fit a structured field */}
-                    {user.role==="owner" && (()=>{
-                      const draft = remarkDrafts[r.id] ?? r.remark ?? "";
-                      const dirty = draft !== (r.remark||"");
-                      return (
-                        <div style={{marginTop:8,display:"flex",gap:6,alignItems:"center"}}>
-                          <input value={draft} placeholder="Add a remark…"
-                            onChange={e=>setRemarkDrafts(prev=>({...prev,[r.id]:e.target.value}))}
-                            style={{flex:1,background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,
-                              padding:"5px 8px",fontSize:11,color:C.text,outline:"none"}} />
-                          {dirty && (
-                            <button onClick={()=>saveRemark(r)}
-                              style={{flexShrink:0,padding:"5px 10px",borderRadius:6,border:`1px solid ${C.blue}`,
-                                background:"transparent",color:C.blue,fontWeight:700,fontSize:11,cursor:"pointer"}}>
-                              💾 Save
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })()}
+              <DieselReqCard key={r.id} r={r} pump={pump} {...cardDeps}>
+                {/* Pump correction — owner only */}
+                {user.role==="owner" && (
+                  <div style={{marginTop:8,display:"flex",alignItems:"center",gap:6}}>
+                    <span style={{color:C.muted,fontSize:11}}>Pump</span>
+                    <select value={r.pumpId||""} onChange={e=>changeRequestPump(r, e.target.value)}
+                      style={{background:"transparent",border:`1px solid ${C.border}`,borderRadius:6,padding:"2px 6px",fontSize:12,color:C.muted,outline:"none"}}>
+                      {pumps.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+                    </select>
                   </div>
-                  <div style={{display:"flex",flexDirection:"column",gap:6,alignItems:"flex-end"}}>
-                    <button onClick={()=>markOwnerVerified(r, !r.ownerVerified)}
-                      style={{flexShrink:0,padding:"7px 14px",borderRadius:8,border:`1.5px solid ${r.ownerVerified?C.green:C.teal}`,
-                        background:r.ownerVerified?C.green+"22":"transparent",
-                        color:r.ownerVerified?C.green:C.teal,fontWeight:700,fontSize:12,cursor:"pointer"}}>
-                      {r.ownerVerified?"✓ Checked":"Mark Checked"}
+                )}
+                {!r.lrNo && user.role==="owner" && (
+                  noLrItem ? (
+                    <div style={{color:C.orange,fontSize:11,marginTop:6,fontWeight:700}}>
+                      ⏳ Employee notified — {noLrDaysLeft>0 ? `${noLrDaysLeft} day(s) left before this becomes a loan` : "loan will be applied on next check"}
+                    </div>
+                  ) : (
+                    <button onClick={()=>createNoLrActionItem(r)}
+                      style={{marginTop:8,alignSelf:"flex-start",padding:"6px 12px",borderRadius:8,border:`1.5px solid ${C.orange}`,background:"transparent",color:C.orange,fontWeight:700,fontSize:11,cursor:"pointer"}}>
+                      📨 Notify Employee — Add Vehicle & Attach
                     </button>
-                    {user.role==="owner" && (
-                      <button onClick={()=>deleteVerifyRequest(r)}
-                        style={{flexShrink:0,padding:"6px 10px",borderRadius:8,border:`1.5px solid ${C.red}66`,
-                          background:"transparent",color:C.red,fontWeight:700,fontSize:11,cursor:"pointer"}}>
-                        🗑 Delete
-                      </button>
-                    )}
-                  </div>
+                  )
+                )}
+                {ownerTools(r)}
+                <div style={{display:"flex",gap:8,marginTop:8,flexWrap:"wrap"}}>
+                  <button onClick={()=>markOwnerVerified(r, !r.ownerVerified)}
+                    style={{padding:"7px 14px",borderRadius:8,border:`1.5px solid ${r.ownerVerified?C.green:C.teal}`,background:r.ownerVerified?C.green+"22":"transparent",
+                      color:r.ownerVerified?C.green:C.teal,fontWeight:700,fontSize:12,cursor:"pointer"}}>
+                    {r.ownerVerified?"✓ Checked":"Mark Checked"}
+                  </button>
+                  {user.role==="owner" && (
+                    <button onClick={()=>deleteVerifyRequest(r)}
+                      style={{padding:"6px 10px",borderRadius:8,border:`1.5px solid ${C.red}66`,background:"transparent",color:C.red,fontWeight:700,fontSize:11,cursor:"pointer"}}>
+                      🗑 Delete
+                    </button>
+                  )}
                 </div>
-              </div>
+              </DieselReqCard>
             );
           })}
         </div>
@@ -19945,37 +19857,9 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                         textTransform:"uppercase",letterSpacing:1,marginBottom:8}}>
                         Confirmed Indents
                       </div>
-                      {p.pIndents.slice(0,10).map(i => {
-                        const trip = trips.find(t=>t.id===i.tripId);
-                        return (
-                          <div key={i.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",
-                            padding:"6px 0",borderBottom:`1px solid ${C.border}11`,fontSize:12,gap:8}}>
-                            <div style={{display:"flex",alignItems:"center",gap:8,minWidth:0}}>
-                              {user.role==="owner" && (
-                                <button onClick={()=>markOwnerVerified(i, !i.ownerVerified)}
-                                  title={i.ownerVerified ? "Checked — click to uncheck" : "Not checked — click to mark checked"}
-                                  style={{flexShrink:0,width:20,height:20,borderRadius:5,cursor:"pointer",
-                                    border:`1.5px solid ${i.ownerVerified?C.green:C.border}`,
-                                    background:i.ownerVerified?C.green:"transparent",
-                                    color:"#fff",fontSize:12,fontWeight:900,lineHeight:1,
-                                    display:"flex",alignItems:"center",justifyContent:"center",padding:0}}>
-                                  {i.ownerVerified?"✓":""}
-                                </button>
-                              )}
-                              <span style={{color:C.muted,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{i.truckNo} · #{i.indentNo} · {i.date}</span>
-                            </div>
-                            <div style={{textAlign:"right",flexShrink:0}}>
-                              <div style={{color:C.text,fontWeight:600}}>{fmt(i.amount)}</div>
-                              {(i.hsd>0||i.advance>0) && (
-                                <div style={{color:C.muted,fontSize:10}}>
-                                  {i.hsd>0&&<span>HSD {fmt(i.hsd)}</span>}
-                                  {i.advance>0&&<span style={{marginLeft:4}}>+Adv {fmt(i.advance)}</span>}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
+                      {p.pIndents.slice(0,10).map(i => (
+                        <div key={i.id} style={{marginBottom:8}}><DieselReqCard r={i} pump={p} {...cardDeps}>{ownerTools(i)}</DieselReqCard></div>
+                      ))}
                       {p.pIndents.length > 10 && (
                         <div style={{color:C.muted,fontSize:11,textAlign:"center",marginTop:4}}>
                           +{p.pIndents.length-10} more indents
@@ -20475,109 +20359,8 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
               const isEditing = editReqId===req.id;
               const canEditReq = (user.role==="owner"||user.role==="fleet_manager"||user.role==="manager") && req.status==="open";
               return (
-                <div key={req.id} style={{background:C.card,borderRadius:12,padding:"12px 14px",
-                  borderLeft:`3px solid ${isEditing?C.blue:statusColor}`}}>
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
-                    <div style={{flex:1,minWidth:0}}>
-                      <div style={{fontWeight:800,fontSize:14}}>
-                        <span style={{color:C.orange}}>#{req.indentNo}</span>
-                        {" · "}{req.truckNo}
-                      </div>
-                      <div style={{color:C.muted,fontSize:12,marginTop:2}}>
-                        {req.date}{pump?" · "+pump.name:""}
-                        {(req.requestedBy||req.createdBy)&&(
-                          <span style={{color:C.muted}}>{" · "}By: <b style={{color:C.text}}>{req.requestedBy||req.createdBy}</b></span>
-                        )}
-                      </div>
-                      <div style={{color:C.muted,fontSize:10.5,marginTop:1}}>
-                        Created {req.createdAt||"—"}
-                        {!hasBill(req) && <span style={{color:C.red,fontWeight:700}}>{" · No bill"}</span>}
-                      </div>
-                      {(req.dieselAmount||req.cashAmount) ? (
-                        <div style={{color:C.muted,fontSize:11,marginTop:2,display:"flex",gap:8}}>
-                          {req.dieselAmount ? <span>⛽ <b style={{color:C.text}}>₹{req.dieselAmount.toLocaleString("en-IN")}</b></span> : null}
-                          {req.cashAmount   ? <span>💵 <b style={{color:C.text}}>₹{req.cashAmount.toLocaleString("en-IN")}</b></span>   : null}
-                        </div>
-                      ) : null}
-                      {req.status==="open" && (
-                        <div style={{color:C.muted,fontSize:11,marginTop:2}}>
-                          Driver PIN: <b style={{fontFamily:"monospace",fontSize:15,color:C.teal,letterSpacing:3}}>{req.pin}</b>
-                        </div>
-                      )}
-                      {req.status==="confirmed" && (
-                        <div style={{color:C.teal,fontSize:11,marginTop:2}}>
-                          ✓ Confirmed by pump — PIN invalidated
-                          {(req.confirmedBy||req.receiptNo) && (
-                            <div style={{marginTop:2,color:C.text}}>
-                              {req.confirmedBy && <span>Confirmed by: <b>{req.confirmedBy}</b></span>}
-                              {req.confirmedBy && req.receiptNo && <span>{" · "}</span>}
-                              {req.receiptNo && <span>Receipt #: <b>{receiptLabel(req.receiptNo,req.extractedNozzle)}</b></span>}
-                            </div>
-                          )}
-                          {(req.originalDieselAmount!=null||req.originalCashAmount!=null) && (
-                            <div style={{marginTop:2}}>
-                              {req.originalDieselAmount!=null && req.originalDieselAmount!==req.dieselAmount && (
-                                <span style={{color:C.orange,fontWeight:700,marginRight:8}}>
-                                  ⚠ Diesel: ₹{(req.originalDieselAmount||0).toLocaleString("en-IN")} → ₹{(req.dieselAmount||0).toLocaleString("en-IN")}
-                                </span>
-                              )}
-                              {req.originalCashAmount!=null && req.originalCashAmount!==req.cashAmount && (
-                                <span style={{color:C.orange,fontWeight:700}}>
-                                  💵 Cash: ₹{(req.originalCashAmount||0).toLocaleString("en-IN")} → ₹{(req.cashAmount||0).toLocaleString("en-IN")}
-                                </span>
-                              )}
-                              {req.confirmedReason && <span style={{color:C.muted,fontWeight:400,marginLeft:4}}>({req.confirmedReason})</span>}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                      {req.lrNo && (
-                        <div style={{color:C.green,fontSize:11,marginTop:2}}>✓ Attached to LR {req.lrNo}</div>
-                      )}
-                      {req.status==="confirmed" && !req.lrNo && !req.tripId && (req.loanAdded
-                        ? <div style={{marginTop:4,background:C.green+"14",border:`1px solid ${C.green}66`,borderRadius:8,padding:"6px 10px",color:C.green,fontSize:11,fontWeight:700,lineHeight:1.45}}>
-                            ✓ Not attached to an LR on purpose — ₹{(req.loanAddedAmount||0).toLocaleString("en-IN")} was added to the vehicle loan{req.loanAddedBy?` by ${req.loanAddedBy}`:""}. Recovered.
-                          </div>
-                        : <div style={{marginTop:4,background:C.red+"11",border:`1px solid ${C.red}66`,borderRadius:8,padding:"6px 10px",color:C.red,fontSize:11,fontWeight:700,lineHeight:1.45}}>
-                            ⚠ Diesel given but not attached to any LR yet — not recovered. See the “Not Attached” tab.
-                          </div>)}
-                      {req.status==="reconciled" && (
-                        <div style={{color:C.purple,fontSize:11,marginTop:2,fontWeight:700}}>
-                          🔍 Reconciled via pump statement
-                          {req.reconciledAt&&<span style={{fontWeight:400,color:C.muted}}> � {req.reconciledAt.slice(0,10)}</span>}
-                          {req.amountNote&&<span style={{color:C.orange,fontWeight:400}}> � {req.amountNote}</span>}
-                        </div>
-                      )}
-                      {req.status==="attached" && req.confirmedAmount==null && (
-                        <div style={{color:"#d97706",fontSize:10,marginTop:2,fontWeight:600,
-                          background:"#fffbeb",borderRadius:4,padding:"3px 8px",display:"inline-flex",gap:8,alignItems:"center"}}>
-                          ⚠ Attached without pump confirmation
-                          {req.pin && req.pin!=="****" && (
-                            <span style={{fontFamily:"monospace",letterSpacing:3,color:"#d97706",
-                              background:"#fef3c7",borderRadius:4,padding:"1px 6px",fontSize:12,fontWeight:800}}>
-                              PIN: {req.pin}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      {(changed||req.amountNote) && (
-                        <div style={{color:C.orange,fontSize:11,marginTop:2}}>
-                          {req.amountNote
-                            ? <span>⚠ {req.amountNote}</span>
-                            : <>
-                                {_dslChg && <div>⛽ Diesel: ₹{(_origDsl||0).toLocaleString("en-IN")} → ₹{(req.dieselAmount||0).toLocaleString("en-IN")}</div>}
-                                {_cshChg && <div>💵 Cash: ₹{(_origCsh||0).toLocaleString("en-IN")} → ₹{(req.cashAmount||0).toLocaleString("en-IN")}</div>}
-                              </>
-                          }
-                        </div>
-                      )}
-                    </div>
-                    <div style={{textAlign:"right",flexShrink:0,marginLeft:10}}>
-                      <div style={{fontWeight:800,fontSize:16,color:statusColor}}>
-                        {fmt(effAmt)}
-                      </div>
-                      <Badge label={req.status.toUpperCase()} color={statusColor}/>
-                      <div style={{marginTop:6,display:"flex",flexDirection:"column",gap:4,alignItems:"flex-end"}}>
+                <DieselReqCard key={req.id} r={req} pump={pump} {...cardDeps} showPin>
+                      <div style={{marginTop:6,display:"flex",flexDirection:"row",gap:6,flexWrap:"wrap"}}>
                         {canEditReq && !isEditing && (
                           <button onClick={()=>{
                             setEditReqId(req.id);
@@ -20643,10 +20426,7 @@ This was already dispensed — only delete if it was recorded in error.`;
                           </button>
                         )}
                       </div>
-                    </div>
-                  </div>
-
-                  {/* Inline edit form — expands when ✏ Edit is tapped */}
+                  {ownerTools(req)}
                   {isEditing && (
                     <div style={{marginTop:12,paddingTop:12,borderTop:`1px solid ${C.border}`,
                       display:"flex",flexDirection:"column",gap:10}}>
@@ -20717,7 +20497,7 @@ This was already dispensed — only delete if it was recorded in error.`;
                       </div>
                     </div>
                   )}
-                </div>
+                </DieselReqCard>
               );
             })}
           </div>
