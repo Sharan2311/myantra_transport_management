@@ -48,6 +48,23 @@ t("skips: other vehicle, other trip types, diesel already attached (either slot 
   assert.equal(pickTripForRequest(req(), trips, pays).id, "OK");
   assert.equal(pickTripForRequest(req(), trips.filter(x => x.id !== "OK"), pays), null);
 });
+t("skips a trip with a payment request marked done (even a small one) — real case SKLC3384", () => {
+  const trips = [trip({ id: "old", date: "2026-10-14" }), trip({ id: "ok", date: "2026-10-01" })];
+  const reqs = [{ tripId: "old", status: "done", amount: 26 }];
+  assert.equal(pickTripForRequest(req(), trips, [], reqs).id, "ok");
+  assert.equal(pickTripForRequest(req(), [trips[0]], [], reqs), null);
+  assert.equal(pickTripForRequest(req(), [trips[0]], [], [{ tripId: "old", status: "pending", amount: 5000 }]).id, "old");   // a pending request is not a payment yet
+});
+t("skips a trip that already carries a payment: Shree paid (any field), net paid, paid DI line", () => {
+  const bad = [
+    trip({ id: "shr", shreeStatus: "paid" }), trip({ id: "part", shreeStatus: "partially_paid" }), trip({ id: "amt", paidAmount: 100 }),
+    trip({ id: "net", netPaid: 500 }), trip({ id: "line", diLines: [{ diNo: "1", paid: true }] }), trip({ id: "lineamt", diLines: [{ diNo: "1", paidAmount: 10 }] }),
+    trip({ id: "ps", paymentStatus: "Paid" }),
+  ];
+  assert.equal(pickTripForRequest(req(), bad, [], []), null);
+  const fresh = trip({ id: "fresh", shreeStatus: "Pending Bill", paymentStatus: "Unpaid", paidAmount: 0, netPaid: 0, diLines: [{ diNo: "1", paid: false }] });
+  assert.equal(pickTripForRequest(req(), [...bad, fresh], [], []).id, "fresh");
+});
 t("a trip flagged No Diesel is still eligible (owner decision)", () => {
   assert.equal(pickTripForRequest(req(), [trip({ noDieselConfirmed: true })], []).id, "T1");
 });
