@@ -55,15 +55,12 @@ t("skips a trip with a payment request marked done (even a small one) — real c
   assert.equal(pickTripForRequest(req(), [trips[0]], [], reqs), null);
   assert.equal(pickTripForRequest(req(), [trips[0]], [], [{ tripId: "old", status: "pending", amount: 5000 }]).id, "old");   // a pending request is not a payment yet
 });
-t("skips a trip that already carries a payment: Shree paid (any field), net paid, paid DI line", () => {
-  const bad = [
-    trip({ id: "shr", shreeStatus: "paid" }), trip({ id: "part", shreeStatus: "partially_paid" }), trip({ id: "amt", paidAmount: 100 }),
-    trip({ id: "net", netPaid: 500 }), trip({ id: "line", diLines: [{ diNo: "1", paid: true }] }), trip({ id: "lineamt", diLines: [{ diNo: "1", paidAmount: 10 }] }),
-    trip({ id: "ps", paymentStatus: "Paid" }),
-  ];
-  assert.equal(pickTripForRequest(req(), bad, [], []), null);
-  const fresh = trip({ id: "fresh", shreeStatus: "Pending Bill", paymentStatus: "Unpaid", paidAmount: 0, netPaid: 0, diLines: [{ diNo: "1", paid: false }] });
-  assert.equal(pickTripForRequest(req(), [...bad, fresh], [], []).id, "fresh");
+t("Shree payments are ignored; driver net paid still blocks", () => {
+  const shree = [trip({ id: "shr", shreeStatus: "paid" }), trip({ id: "part", shreeStatus: "partially_paid" }), trip({ id: "amt", paidAmount: 100 }),
+    trip({ id: "line", diLines: [{ diNo: "1", paid: true, paidAmount: 10 }] })];
+  assert.equal(pickTripForRequest(req(), shree, [], []).id.length > 0, true);                       // all four are eligible
+  assert.equal(pickTripForRequest(req(), [trip({ id: "net", netPaid: 500 })], [], []), null);
+  assert.equal(pickTripForRequest(req(), [trip({ id: "net0", netPaid: 0, shreeStatus: "paid" })], [], []).id, "net0");
 });
 t("a trip flagged No Diesel is still eligible (owner decision)", () => {
   assert.equal(pickTripForRequest(req(), [trip({ noDieselConfirmed: true })], []).id, "T1");
