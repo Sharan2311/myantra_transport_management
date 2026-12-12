@@ -2845,15 +2845,15 @@ function AppMain() {
     }
   }, [dieselRequests, actionItems, rDR]);
 
-  // ── Auto-attach a just-confirmed diesel request to the same vehicle's latest trip that has no diesel and no driver
-  //    payment (rules + tests: diesel_autoattach.js). Owner / manager screens only; runs on every refresh, so it also
+  // ── Auto-attach a just-confirmed diesel request to the same vehicle's latest trip that has no diesel and no payment
+  //    (rules + tests: diesel_autoattach.js). Owner / manager screens only; runs on every refresh, so it also
   //    catches confirmations made on other phones. A request is tried once per session; a failure is shown, never silent.
   const autoAttachTried = React.useRef(new Set());
   useEffect(() => {
-    if(!user || !isOwnerOrManager(user) || !(rT && rDR && rDP)) return;
+    if(!user || !isOwnerOrManager(user) || !(rT && rDR && rDP && rPR)) return;
     for(const r of (dieselRequests||[])) {
       if(autoAttachTried.current.has(r.id) || !isFreshConfirmed(r)) continue;
-      const tr = pickTripForRequest(r, trips, driverPays);
+      const tr = pickTripForRequest(r, trips, driverPays, paymentRequests);
       if(!tr) continue;
       autoAttachTried.current.add(r.id);
       (async () => {
@@ -2874,7 +2874,7 @@ function AppMain() {
         }
       })();
     }
-  }, [dieselRequests, trips, driverPays, rT, rDR, rDP, user]);
+  }, [dieselRequests, trips, driverPays, paymentRequests, rT, rDR, rDP, rPR, user]);
 
   if (!user) {
     if (loading) return (
