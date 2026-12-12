@@ -711,6 +711,12 @@ export const DB = {
   deleteCashTransfer: id => deleteOne('mye_cash_transfers', id),
 
   // Diesel Requests
+  // Eligible trips for a vehicle (LR, date, DI, qty only — no money) so the pump phone can offer a choice without loading trips.
+  getDieselCandidateTrips: async (truckNo) => {
+    const { data, error } = await supabase.rpc('diesel_candidate_trips', { p_truck: truckNo });
+    if (error) throw error;
+    return (data||[]).map(x => ({ id: x.trip_id, lrNo: x.lr_no, date: x.trip_date, diNo: x.di_no, qty: +x.qty||0 }));
+  },
   getDieselRequests: async () => {
     try {
       // Was a plain select('*') with no pagination — Supabase/PostgREST caps
@@ -773,6 +779,7 @@ export const DB = {
         remark: r.remark||'',
         loanAdded: r.loan_added===true,
         noAutoAttach: r.no_auto_attach===true,
+        chosenTripId: r.chosen_trip_id||'',
         loanAddedAmount: r.loan_added_amount!=null ? +(r.loan_added_amount) : null,
         loanAddedBy: r.loan_added_by||'',
         loanAddedAt: r.loan_added_at||'',
@@ -875,6 +882,8 @@ export const DB = {
       loan_added: r.loanAdded===true,
       // written only when set, so saving works before the no_auto_attach column exists on a project
       ...(r.noAutoAttach ? { no_auto_attach: true } : {}),
+      // trip picked at confirmation (pump operator or owner); the owner's app attaches to it — see diesel_autoattach.js
+      chosen_trip_id: r.chosenTripId||null,
       loan_added_amount: r.loanAddedAmount??null,
       loan_added_by: r.loanAddedBy||null,
       loan_added_at: r.loanAddedAt||null,
