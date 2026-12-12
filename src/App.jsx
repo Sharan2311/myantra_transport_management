@@ -40,7 +40,9 @@ import HuskMod from "./Husk.jsx";
 import VolumeReport from "./VolumeReport.jsx";
 import { DieselReqCard, DieselOwnerTools } from "./DieselReqCard.jsx";
 import { featureEnabled } from "./feature_gate.js";
-import { isFreshConfirmed, pickTripForRequest, attachPatch, detachPatch } from "./diesel_autoattach.js";
+import { isFreshConfirmed, decideAttach, offerableTrips, attachPatch, detachPatch, netAfterDiesel } from "./diesel_autoattach.js";
+import { resolveTripChoice, TripChoiceHost } from "./trip_choice.jsx";
+import { DieselTripPicker } from "./DieselTripPicker.jsx";
 import { loadRuntimeConfig, RC, canFeature as canFeatureRC, logScan, isPaymentDue, submitPaymentProof, getPendingPayment, fetchMyInvoices } from "./runtime_config.js";
 import { initSupabase } from "./supabase.js";
 import { supabase } from "./supabase.js";
@@ -2675,6 +2677,8 @@ function AppMain() {
     gstReleases, setGstReleases:dbSetGstReleases,
     cashTransfers, setCashTransfers:dbSetCashTransfers,
     paymentRequests, setPaymentRequests,
+    // defined further down (needs state declared after this object) — called later, so the late binding is safe
+    attachRequestToTrip: (...a) => attachRequestToTrip(...a), skipRequestAttach: (...a) => skipRequestAttach(...a),
     actionItems, setActionItems,
     invoiceRegistry, setInvoiceRegistry,
     clinkerBills, setClinkerBills,
@@ -2845,34 +2849,60 @@ function AppMain() {
     }
   }, [dieselRequests, actionItems, rDR]);
 
-  // ── Auto-attach a just-confirmed diesel request to the same vehicle's latest trip that has no diesel and no payment
-  //    (rules + tests: diesel_autoattach.js). Owner / manager screens only; runs on every refresh, so it also
-  //    catches confirmations made on other phones. A request is tried once per session; a failure is shown, never silent.
+  // ── Attach a confirmed diesel request to a trip (rules + tests: diesel_autoattach.js) ──────────────────────────────
+  //    Used by the background attach below and by the "Choose trip" pickers. Writes, in this order, and shows any failure:
+  //    the request → the trip → the excess-diesel wallet debit (when diesel makes net pay negative, exactly like the
+  //    normal trip save). A non-owner's attach that leaves net negative also flags the trip "pending approval".
+  const attachRequestToTrip = async (r, tr, why = "") => {
+    const {updReq, updTrip: t0, xd} = attachPatch(r, tr, {by: user?.username || "system", createdAt: nowTs(), today: today()});
+    let updTrip = t0;
+    if(negativeNetNeedsApproval(updTrip, (vehicles||[]).find(v=>v.truckNo===updTrip.truckNo), updTrip.dieselEstimate, user))
+      updTrip = {...updTrip, pendingApproval:true, pendingApprovalBy:user.username, pendingApprovalAt:nowTs()};
+    setDieselRequests(p => p.map(x => x.id===r.id ? updReq : x));
+    const ok = await saveDieselAttachSafe(setDieselRequests, r, updReq, {log, context:"attach to trip" + (why ? ` (${why})` : "")});
+    if(!ok) return false;
+    try {
+      await DB.saveTrip(updTrip);
+      setTrips(p => p.map(t => t.id===tr.id ? updTrip : t));
+    } catch(e) {
+      // the trip did not take the diesel: put the request back so nothing is half-attached
+      try { await DB.saveDieselRequest(r); } catch(e2) { console.error("attach revert:", e2); }
+      setDieselRequests(p => p.map(x => x.id===r.id ? r : x));
+      saveFail("Diesel attach (trip not saved, request restored):")(e);
+      alert(`⚠ Diesel indent #${r.indentNo} could NOT be attached to LR ${tr.lrNo}.\n\n${e.message||e}\n\nThe request is still confirmed and unattached — attach it by hand.`);
+      return false;
+    }
+    if(xd) {
+      setCashTransfers(prev => [xd, ...(Array.isArray(prev)?prev:[]).filter(x => x.id!==xd.id)]);
+      try { await DB.saveCashTransfer(xd); log("EXCESS DIESEL", `${(employees||[]).find(e=>e.id===xd.empId)?.name||"—"} −₹${xd.amount} LR:${tr.lrNo||"—"} (diesel attach)`); }
+      catch(e) {
+        saveFail("excess diesel save:")(e);
+        alert(`⚠ Indent #${r.indentNo} is attached to LR ${tr.lrNo}, but the ₹${xd.amount} excess-diesel debit to the employee wallet did NOT save.\n\n${e.message||e}\n\nAdd the debit by hand.`);
+      }
+    }
+    log("DIESEL ATTACH", `Indent #${r.indentNo} (${r.truckNo}) → LR ${tr.lrNo} · ${fmt(Number(r.amount||0))}${why ? ` (${why})` : ""}`);
+    return true;
+  };
+  // "None of these": leave unattached for good (the background attach never touches it again).
+  const skipRequestAttach = async (r) => {
+    const upd = {...r, noAutoAttach:true, chosenTripId:""};
+    setDieselRequests(p => p.map(x => x.id===r.id ? upd : x));
+    try { await DB.saveDieselRequest(upd); log("DIESEL NO TRIP", `Indent #${r.indentNo} (${r.truckNo}) — left unattached on purpose`); }
+    catch(e) { setDieselRequests(p => p.map(x => x.id===r.id ? r : x)); saveFail("saveDieselRequest no-trip:")(e); }
+  };
+
+  // Background attach, owner / manager screens only, on every refresh (so it also catches confirmations made on pump
+  // phones): one eligible trip → attach; a trip picked at confirmation → attach to it. Two or more → a person chooses
+  // (the "Choose trip" prompt in the Diesel tab). A request is tried once per session; a failure is shown, never silent.
   const autoAttachTried = React.useRef(new Set());
   useEffect(() => {
     if(!user || !isOwnerOrManager(user) || !(rT && rDR && rDP && rPR)) return;
     for(const r of (dieselRequests||[])) {
-      if(autoAttachTried.current.has(r.id) || !isFreshConfirmed(r)) continue;
-      const tr = pickTripForRequest(r, trips, driverPays, paymentRequests);
-      if(!tr) continue;
+      if(autoAttachTried.current.has(r.id) || !(r.chosenTripId || isFreshConfirmed(r))) continue;
+      const d = decideAttach(r, {trips, driverPays, paymentRequests});
+      if(d.action !== "attach") continue;
       autoAttachTried.current.add(r.id);
-      (async () => {
-        const {updReq, updTrip} = attachPatch(r, tr);
-        setDieselRequests(p => p.map(x => x.id===r.id ? updReq : x));
-        const ok = await saveDieselAttachSafe(setDieselRequests, r, updReq, {log, context:"auto-attach on confirm"});
-        if(!ok) return;
-        try {
-          await DB.saveTrip(updTrip);
-          setTrips(p => p.map(t => t.id===tr.id ? updTrip : t));
-          log("DIESEL AUTO-ATTACH", `Indent #${r.indentNo} (${r.truckNo}) → LR ${tr.lrNo} · ${fmt(Number(r.amount||0))} (auto, on confirm)`);
-        } catch(e) {
-          // the trip did not take the diesel: put the request back so nothing is half-attached
-          try { await DB.saveDieselRequest(r); } catch(e2) { console.error("auto-attach revert:", e2); }
-          setDieselRequests(p => p.map(x => x.id===r.id ? r : x));
-          saveFail("Diesel auto-attach (trip not saved, request restored):")(e);
-          alert(`⚠ Diesel indent #${r.indentNo} could NOT be attached to LR ${tr.lrNo}.\n\n${e.message||e}\n\nThe request is still confirmed and unattached — attach it by hand.`);
-        }
-      })();
+      attachRequestToTrip(r, d.trip, r.chosenTripId ? "trip chosen at confirmation" : "only eligible trip");
     }
   }, [dieselRequests, trips, driverPays, paymentRequests, rT, rDR, rDP, rPR, user]);
 
@@ -3092,6 +3122,7 @@ function AppMain() {
         {tab==="admin"      && can(user,"admin")      && <UserAdmin  users={users} setUsers={dbSetUsers} user={user} log={log} pumps={pumps||[]} employees={employees||[]} />}
         {tab==="more"       && <MoreMenu user={user} setTab={setTab} trips={roleTrips} driverPays={driverPays} vehicles={vehicles} />}
         </ErrorBoundary>
+        <TripChoiceHost C={C} />
       </div>
       <BottomNav tab={tab} setTab={setTab} user={user} trips={roleTrips} driverPays={driverPays} vehicles={vehicles} dieselRequests={dieselRequests} />
     </div>
@@ -13766,8 +13797,11 @@ function DieselReceiptScan({ selected, pumps, dieselRequests=[], cashAmount, use
         const confTotal   = confDiesel + confCash;
         const dieselChanged = confDiesel !== origDiesel;
         const cashChanged   = confCash   !== origCash;
+        // two or more eligible trips → pick one (or "None of these") before this confirms
+        const tripChoice = await resolveTripChoice(selected, DB.getDieselCandidateTrips);
         const updReq = {
           ...selected,
+          ...tripChoice,
           status:              "confirmed",
           dieselAmount:        confDiesel,
           cashAmount:          confCash,
@@ -17094,8 +17128,11 @@ function PumpPortal({dieselRequests=[], setDieselRequests, pumps=[], pumpPayment
     const dieselChanged = confDiesel !== origDiesel;
     const cashChanged   = confCash   !== origCash;
     const changed = dieselChanged || cashChanged;
+    // two or more eligible trips for this vehicle → the operator must pick one (or "None of these") before this saves
+    const tripChoice = await resolveTripChoice(selected, DB.getDieselCandidateTrips);
     const updReq = {
       ...selected,
+      ...tripChoice,
       status:          "confirmed",
       dieselAmount:    confDiesel,   // confirmed HSD component
       cashAmount:      confCash,     // confirmed cash component
@@ -17811,8 +17848,11 @@ function DieselReceiptReviewCard({ req, pumps, dieselRequests=[], user, log, vie
     try {
       const dieselAmount = req.extractedAmount ?? req.dieselAmount ?? req.amount;
       const cashAmount   = req.cashAmount ?? 0;
+      // two or more eligible trips → pick one (or "None of these") before the approval saves
+      const tripChoice = await resolveTripChoice({...req, truckNo: normVehicleNo(vehicleNo)}, DB.getDieselCandidateTrips);
       const updReq = {
         ...req,
+        ...tripChoice,
         truckNo: normVehicleNo(vehicleNo),
         pumpId:  pumpId || req.pumpId,
         date,
@@ -18065,7 +18105,7 @@ function DuplicateDieselPanel({ dieselRequests, trips, log, setDieselRequests })
   );
 }
 
-function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, setIndents, pumpPayments, setPumpPayments, pumps, setPumps, driverPays, setDriverPays, user, log, viewOnly=false, dieselRequests=[], setDieselRequests, dieselRequestsReady=false, settings, actionItems=[], setActionItems, navTarget, setNavTarget}) {
+function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, setIndents, pumpPayments, setPumpPayments, pumps, setPumps, driverPays, setDriverPays, user, log, viewOnly=false, dieselRequests=[], setDieselRequests, dieselRequestsReady=false, settings, actionItems=[], setActionItems, navTarget, setNavTarget, paymentRequests=[], attachRequestToTrip, skipRequestAttach}) {
   const [view,        setView]        = useState("requests");
   const [unattachedFilter, setUnattachedFilter] = useState("notrec");
   const [dayPump, setDayPump] = useState("all");      // By Day view: pump filter
@@ -18550,6 +18590,32 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
         draft={remarkDrafts[r.id]} setDraft={v=>setRemarkDrafts(prev=>({...prev,[r.id]:v}))}
         onSaveRemark={()=>saveRemark(r)} onAddLoan={()=>addRequestToVehicleLoan(r)}/>
     : null;
+
+  // ── "Choose trip": confirmed diesel that fits two or more trips (or whose picked trip is no longer free) waits here
+  //    for a person to pick; also the manual picker on each Not Attached card. Rules: diesel_autoattach.js.
+  const canAttachHere = !viewOnly && isOwnerOrManager(user) && !!attachRequestToTrip;
+  const tripOffer = (r, c) => ({id:c.id, lrNo:c.lrNo, date:c.date, diNo:c.diNo, qty:c.qty, net:netAfterDiesel(c, r.amount)});
+  const attachPicked = (r, cands, id) => { const t = cands.find(x=>x.id===id); if(t) attachRequestToTrip(r, t, `chosen by ${user.username}`); };
+  const chooseList = !canAttachHere ? [] : (dieselRequests||[])
+    .filter(r => r.status==="confirmed" && !r.loanAdded && !r.tripId && !r.lrNo && !r.noAutoAttach)
+    .map(r => ({r, d: decideAttach(r, {trips, driverPays, paymentRequests})}))
+    .filter(x => x.d.action==="choose");
+  const chooseBanner = chooseList.length===0 ? null : (
+    <div style={{background:C.orange+"11",border:`2px solid ${C.orange}`,borderRadius:12,padding:12,display:"flex",flexDirection:"column",gap:10}}>
+      <div style={{fontWeight:800,fontSize:14,color:C.orange}}>⚠ Choose trip — {chooseList.length} confirmed diesel request{chooseList.length===1?"":"s"} need{chooseList.length===1?"s":""} a trip</div>
+      {chooseList.slice(0,5).map(({r,d}) => (
+        <div key={r.id} style={{background:C.card,borderRadius:10,padding:10}}>
+          <div style={{fontWeight:800,fontSize:13}}>#{r.indentNo} · {r.truckNo} · {fmt(pumpOwedAmount(r))} <span style={{color:C.muted,fontWeight:600,fontSize:11}}>· {r.date}</span></div>
+          {d.reason && <div style={{color:C.red,fontSize:11,marginTop:2}}>{d.reason}{d.blocked?.length ? ` — ${d.blocked.map(b=>b.lrNo).join(", ")}` : ""}</div>}
+          <div style={{marginTop:6}}>
+            <DieselTripPicker C={C} showNet candidates={d.candidates.map(c=>tripOffer(r,c))}
+              onPick={id=>attachPicked(r, d.candidates, id)} onNone={()=>skipRequestAttach(r)} />
+          </div>
+        </div>
+      ))}
+      {chooseList.length>5 && <div style={{color:C.muted,fontSize:11}}>+{chooseList.length-5} more — pick these first, the rest appear next.</div>}
+    </div>
+  );
 
   // Owner-only delete of a diesel request from the Verify tab.
   const deleteVerifyRequest = (req) => {
@@ -19326,6 +19392,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
         </div>
       )}
 
+      {chooseBanner}
       <PillBar items={[
         {id:"requests", label:`Requests (${(dieselRequests||[]).filter(r=>r.status!=="attached").length})`, color:C.teal},
         ...(pendingReceiptReviews.length>0 ? [{id:"review", label:`📷 Review (${pendingReceiptReviews.length})`, color:C.red}] : []),
@@ -19362,6 +19429,14 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
               <DieselReqCard key={req.id} r={req} pump={pumps.find(p=>p.id===req.pumpId)} {...cardDeps}>
                 {ageDays!=null && <div style={{color:C.muted,fontSize:11,marginTop:3}}>{ageDays} day{ageDays===1?"":"s"} ago{!recovered&&ageDays>=3?" — still not recovered":""}</div>}
                 {ownerTools(req)}
+                {canAttachHere && !req.loanAdded && (() => {
+                  const { candidates } = offerableTrips(req, {trips, driverPays, paymentRequests});
+                  return candidates.length===0 ? null : (
+                    <div style={{marginTop:8}}>
+                      <DieselTripPicker C={C} showNet candidates={candidates.map(c=>tripOffer(req,c))}
+                        onPick={id=>attachPicked(req, candidates, id)} onNone={()=>skipRequestAttach(req)} />
+                    </div>);
+                })()}
               </DieselReqCard>))}
           </div>
         );
