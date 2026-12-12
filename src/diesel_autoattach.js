@@ -23,15 +23,11 @@ export function isFreshConfirmed(r, now = Date.now(), windowMs = AUTO_ATTACH_WIN
 
 const hasDiesel = t => !!String(t.dieselIndentNo || "").trim() || !!String(t.dieselIndentNo2 || "").trim() || (+t.dieselEstimate || 0) > 0 || (+t.dieselEstimate2 || 0) > 0;
 
-// A trip that already carries any payment: Shree has paid it (status, amount or a paid DI line), the driver has been
-// paid (net paid), or a payment request for it is marked done.
-const hasPayment = (t, doneReqTrips) =>
-  doneReqTrips.has(t.id) ||
-  (+t.netPaid || 0) > 0 || (+t.paidAmount || 0) > 0 ||
-  /^(paid|partially_paid)$/i.test(String(t.shreeStatus || "").trim()) || /^(paid|partial)/i.test(String(t.paymentStatus || "").trim()) ||
-  (t.diLines || []).some(l => l && (l.paid === true || (+l.paidAmount || 0) > 0));
+// A trip the driver has already been paid on: net paid above 0, or a payment request for it marked done.
+// (Shree's payments to us are unrelated to what is owed to the driver, so they are ignored.)
+const hasPayment = (t, doneReqTrips) => doneReqTrips.has(t.id) || (+t.netPaid || 0) > 0;
 
-// Most recent trip (by date, then created time) of the request's vehicle with no diesel and no payment of any kind.
+// Most recent trip (by date, then created time) of the request's vehicle with no diesel and no driver payment of any kind.
 export function pickTripForRequest(req, trips, driverPays, paymentRequests) {
   const paid = new Set((driverPays || []).filter(p => (+p.amount || 0) !== 0).map(p => p.tripId));
   const doneReqTrips = new Set((paymentRequests || []).filter(p => String(p.status || "").toLowerCase() === "done").map(p => p.tripId));
