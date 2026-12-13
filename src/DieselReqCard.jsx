@@ -1,4 +1,5 @@
 import React from "react";
+import { isClosedNoLoan } from "./diesel_loan.js";
 
 // One diesel request card, used by every Diesel sub-tab, so a request shows the same facts wherever it is seen.
 // Everything it needs comes in as props (colours, formatters), so it can be rendered on its own in tests.
@@ -66,14 +67,18 @@ export function DieselReqCard({ r, pump, C, fmt, receiptLabel, hasBill, pumpOwed
       {r.status === "attached" && r.confirmedAmount == null && (
         <div style={{ ...small, color: "#d97706", fontWeight: 600 }}>⚠ Attached without pump confirmation</div>
       )}
-      {unattached && (r.loanAdded
+      {unattached && isClosedNoLoan(r)
+        ? <div style={{ marginTop: 5, background: C.blue + "14", border: `1px solid ${C.blue}66`, borderRadius: 8, padding: "6px 10px", color: C.blue, fontSize: 11, fontWeight: 700, lineHeight: 1.45 }}>
+            ✓ Closed by owner{r.loanAddedBy ? ` (${r.loanAddedBy})` : ""} — no trip, no loan. Fuel was given and still counts for the pump.
+          </div>
+        : unattached && (r.loanAdded
         ? <div style={{ marginTop: 5, background: C.green + "14", border: `1px solid ${C.green}66`, borderRadius: 8, padding: "6px 10px", color: C.green, fontSize: 11, fontWeight: 700, lineHeight: 1.45 }}>
             ✓ Not attached to an LR on purpose — {rs(r.loanAddedAmount)} was added to the vehicle loan{r.loanAddedBy ? ` by ${r.loanAddedBy}` : ""}. Recovered.
           </div>
         : <div style={{ marginTop: 5, background: C.red + "11", border: `1px solid ${C.red}66`, borderRadius: 8, padding: "6px 10px", color: C.red, fontSize: 11, fontWeight: 700, lineHeight: 1.45 }}>
             ⚠ Diesel given but not attached to any LR yet — not recovered. See the “Not Attached” tab.
           </div>)}
-      {!unattached && r.loanAdded && (
+      {!unattached && r.loanAdded && !isClosedNoLoan(r) && (
         <div style={{ marginTop: 5, color: C.orange, fontSize: 11, fontWeight: 700 }}>💰 {rs(r.loanAddedAmount)} added to vehicle loan{r.loanAddedBy ? ` by ${r.loanAddedBy}` : ""}</div>
       )}
       {r.ownerVerified && (
@@ -86,7 +91,7 @@ export function DieselReqCard({ r, pump, C, fmt, receiptLabel, hasBill, pumpOwed
 }
 
 // Owner-only actions drawn under a card: add to the vehicle's loan (only while canLoan) and a remark box.
-export function DieselOwnerTools({ r, C, fmt, pumpOwedAmount, canLoan, draft, setDraft, onSaveRemark, onAddLoan }) {
+export function DieselOwnerTools({ r, C, fmt, pumpOwedAmount, canLoan, canClose, draft, setDraft, onSaveRemark, onAddLoan, onClose }) {
   const text = draft ?? r.remark ?? "";
   const dirty = text !== (r.remark || "");
   return (
@@ -95,6 +100,12 @@ export function DieselOwnerTools({ r, C, fmt, pumpOwedAmount, canLoan, draft, se
         <button onClick={onAddLoan}
           style={{ alignSelf: "flex-start", padding: "6px 12px", borderRadius: 8, border: `1.5px solid ${C.red}`, background: "transparent", color: C.red, fontWeight: 700, fontSize: 11, cursor: "pointer" }}>
           💰 Add {fmt(pumpOwedAmount(r))} to Vehicle Loan
+        </button>
+      )}
+      {canClose && (
+        <button onClick={onClose}
+          style={{ alignSelf: "flex-start", padding: "6px 12px", borderRadius: 8, border: `1.5px solid ${C.blue}`, background: "transparent", color: C.blue, fontWeight: 700, fontSize: 11, cursor: "pointer" }}>
+          {"✓ Close: no trip, no loan"}
         </button>
       )}
       <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
