@@ -37,6 +37,28 @@ export function applyRequestToLoan(vehicle, req, { amount, by, at, date }) {
   return { vehicle: newVehicle, request: newReq, txn };
 }
 
+// Owner action: close a confirmed, unattached request that has a remark (e.g. "Loaded in kori") with no trip and no loan.
+// It stays "confirmed" with its full amount, so the pump balance still counts it. It reuses the loanAdded gate (which every
+// attach list already honours) with a loan amount of 0, which is what marks it as "closed" and not "added to loan".
+export const CLOSE_NOTE = "Closed by owner: no trip, no loan";
+
+export const isClosedNoLoan = (req) => !!req && req.loanAdded === true && req.loanAddedAmount === 0;
+
+export function canCloseNoLoan(req) {
+  if (!req) return "No request";
+  if (req.status !== "confirmed") return "Only a confirmed request can be closed";
+  if (req.lrNo || req.tripId) return "This request is already attached to an LR";
+  if (isClosedNoLoan(req)) return "Already closed";
+  if (req.loanAdded) return "Already added to the vehicle loan";
+  if (!String(req.remark || "").trim()) return "Add a remark first (why it is not for a trip or a loan)";
+  return "";
+}
+
+export function closeWithoutLoan(req, { by, at }) {
+  const remark = String(req.remark || "").includes(CLOSE_NOTE) ? req.remark : `${req.remark} | ${CLOSE_NOTE}`;
+  return { ...req, loanAdded: true, loanAddedAmount: 0, loanAddedBy: by, loanAddedAt: at, remark };
+}
+
 // Confirmed requests that never got an LR ("not attached"). recovered = the owner added it to the vehicle loan.
 // Not recovered first, oldest first, so the ones that need action are at the top.
 export function unattachedConfirmed(requests, nowMs = Date.now()) {
@@ -45,7 +67,7 @@ export function unattachedConfirmed(requests, nowMs = Date.now()) {
     .map((r) => {
       const t = Date.parse(`${r.date}T00:00:00+05:30`);
       const ageDays = Number.isFinite(t) ? Math.max(0, Math.floor((nowMs - t) / 86400000)) : null;
-      return { req: r, recovered: r.loanAdded === true, ageDays };
+      return { req: r, recovered: r.loanAdded === true, closed: isClosedNoLoan(r), ageDays };
     });
   return list.sort((a, b) => (a.recovered - b.recovered) || ((b.ageDays ?? -1) - (a.ageDays ?? -1)));
 }
