@@ -10,7 +10,7 @@ import { stamp, addedLabel } from "./txn_stamp.js";
 import { receiptClashes, receiptLabel } from "./bill_identity.js";
 import { lastEmployeeForVehicle } from "./emp_history.js";
 import { confirmedBlock, sameFormAlready } from "./diesel_create_guard.js";
-import { applyRequestToLoan, canAddToLoan, unattachedConfirmed } from "./diesel_loan.js";
+import { applyRequestToLoan, canAddToLoan, unattachedConfirmed, canCloseNoLoan, closeWithoutLoan } from "./diesel_loan.js";
 
 // One filled diesel-request form = one request. The lock stops a second click while the first is still saving; the id
 // is kept until the save is confirmed, so a retry after a lost reply can never insert a second row.
@@ -18583,10 +18583,27 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
     log&&log("DIESEL REQUEST → VEHICLE LOAN", `Indent #${req.indentNo} · ${req.truckNo} · ₹${amt} added to vehicle loan by ${user?.name||user?.username}`);
   };
 
+  // Owner-only: close a confirmed, unattached request that has a remark — no trip, no loan. It stays confirmed, so the pump
+  // still counts it. Saved first; the screen changes only after the save worked, and a failed save is shown.
+  const closeRequestNoLoan = async (req) => {
+    if(user?.role!=="owner") { alert("Only the owner can close this request."); return; }
+    const why = canCloseNoLoan(req);
+    if(why) { alert(why); return; }
+    if(!window.confirm(`Close Indent #${req.indentNo} · ${req.truckNo} · ₹${pumpOwedAmount(req).toLocaleString("en-IN")} with NO trip and NO loan?\n\nRemark: ${req.remark}\n\nThe diesel stays counted for the pump. It will not be offered to any trip or added to any loan afterwards.`)) return;
+    const upd = closeWithoutLoan(req, {by:user?.name||user?.username, at:new Date().toISOString()});
+    try { await DB.saveDieselRequest(upd); }
+    catch(e) { alert("Failed to save — the request was NOT closed.\n"+e.message); return; }
+    setDieselRequests(prev=>(prev||[]).map(x=>x.id===req.id?upd:x));
+    // the "no LR for 7 days → employee loan" item for this request must not charge anyone later
+    const _ai = (actionItems||[]).filter(ai=>ai.type==="diesel_no_lr" && ai.dieselIndentNo===String(req.indentNo));
+    if(_ai.length && setActionItems){ setActionItems(prev=>(prev||[]).filter(ai=>!_ai.some(x=>x.id===ai.id))); _ai.forEach(ai=>DB.deleteActionItem(ai.id).catch(saveFail("deleteActionItem diesel_no_lr:"))); }
+    log&&log("DIESEL REQUEST CLOSED", `Indent #${req.indentNo} · ${req.truckNo} · ₹${pumpOwedAmount(req)} closed with no trip and no loan by ${user?.name||user?.username} (${req.remark})`);
+  };
+
   // One card for every diesel sub-tab (see DieselReqCard.jsx) — same facts everywhere; owner gets loan + remark under it.
   const cardDeps = {C, fmt, receiptLabel, hasBill, pumpOwedAmount};
   const ownerTools = r => user.role==="owner"
-    ? <DieselOwnerTools r={r} C={C} fmt={fmt} pumpOwedAmount={pumpOwedAmount} canLoan={!canAddToLoan(r)}
+    ? <DieselOwnerTools r={r} C={C} fmt={fmt} pumpOwedAmount={pumpOwedAmount} canLoan={!canAddToLoan(r)} canClose={!canCloseNoLoan(r)} onClose={()=>closeRequestNoLoan(r)}
         draft={remarkDrafts[r.id]} setDraft={v=>setRemarkDrafts(prev=>({...prev,[r.id]:v}))}
         onSaveRemark={()=>saveRemark(r)} onAddLoan={()=>addRequestToVehicleLoan(r)}/>
     : null;
