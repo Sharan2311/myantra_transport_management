@@ -31,3 +31,17 @@ t("tie-break: strong read failed, or fails its own spelling check -> refused", (
   assert.equal(arbitrateReference({ referenceNo: "HDFCH0145396289" }, good("HDFCH01453962893"), { referenceNo: "HDFCH01453962893", characters: chars("HDFCH0145396289"), count: 16 }).ok, false);
 });
 console.log(n + " tests passed");
+// The model sometimes talks around the JSON; that must not fail the scan.
+const { extractJsonObject } = createRequire(import.meta.url)("../netlify/functions/scan-payment.js");
+t("JSON followed or preceded by words is still read", () => {
+  assert.deepEqual(extractJsonObject('{"referenceNo":"HDFCH0145","count":8}\n\nNote: the digits are clear.'), { referenceNo: "HDFCH0145", count: 8 });
+  assert.deepEqual(extractJsonObject('Here is the result:\n```json\n{"referenceNo":"X1"}\n```'), { referenceNo: "X1" });
+});
+t("braces inside a value do not end the object early", () => assert.deepEqual(extractJsonObject('{"paidTo":"A {B} CO","amount":5} trailing }'), { paidTo: "A {B} CO", amount: 5 }));
+t("nothing usable -> null, never a guess", () => { assert.equal(extractJsonObject("I cannot read this"), null); assert.equal(extractJsonObject('{"a":'), null); assert.equal(extractJsonObject(""), null); });
+t("when the tie-break read fails the message says why", () => {
+  const r = arbitrateReference({ referenceNo: "A" }, { referenceNo: "B" }, null, "API 529: Overloaded");
+  assert.equal(r.ok, false); assert.match(r.why, /tie-break read failed — API 529: Overloaded/);
+  assert.equal(arbitrateReference({ referenceNo: "A" }, { referenceNo: "B" }, null).why, "the tie-break read failed");
+});
+console.log(n + " tests passed (with parser)");

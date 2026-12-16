@@ -1,6 +1,7 @@
 // Pump-slip scan: turn the AI's text answer into rows. The AI is told "JSON array only" but sometimes adds text
 // around it (or answers "[]" and then explains). Take the first complete JSON array; never show a raw JSON.parse error.
-const NO_ROWS = "No truck rows found in this image. Upload a pump slip or the pump's Excel screenshot (truck, indent, HSD, advance). A bank payment receipt is not a pump slip.";
+const NO_ROWS = "No truck rows found in this image. Upload a pump slip or the pump's Excel screenshot (truck, indent, HSD, advance), or a bank payment receipt.";
+const noRows = () => Object.assign(new Error(NO_ROWS), { noRows: true });   // the caller may then try the image as a bank receipt
 
 function firstJsonValue(text) {
   const start = text.search(/[\[{]/);
@@ -20,10 +21,10 @@ function firstJsonValue(text) {
 export function parsePumpSlipEntries(text) {
   const clean = String(text || "").replace(/```json|```/g, "").trim();
   const chunk = firstJsonValue(clean);
-  if (!chunk) throw new Error(NO_ROWS);
+  if (!chunk) throw noRows();
   let v;
   try { v = JSON.parse(chunk); } catch { throw new Error("The scan answer could not be read. Please try the upload again."); }
   const rows = Array.isArray(v) ? v : [v];
-  if (rows.length === 0) throw new Error(NO_ROWS);
+  if (rows.length === 0) throw noRows();
   return rows;
 }
