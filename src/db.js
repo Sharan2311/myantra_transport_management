@@ -3,6 +3,7 @@ import { supabase } from './supabase.js'
 import { mergeVehicleForSave } from './vehicle_merge.js'
 import { normalizeUtr, utrLikePattern } from './utr_check.js'
 import { UTR_SOURCES, describeUses, keepExact } from './utr_anywhere.js'
+import { dieselRequestInsertRow } from './diesel_insert_row.js'
 
 const tripFromDB = r => ({
   id: r.id, type: r.type, lrNo: r.lr_no, diNo: r.di_no, truckNo: r.truck_no,
@@ -814,22 +815,7 @@ export const DB = {
     let indentNo = startingIndentNo;
     for(let attempt = 0; attempt < maxAttempts; attempt++) {
       const record = buildRecord(indentNo);
-      const dbRow = {
-        id: record.id,
-        indent_no: record.indentNo,
-        truck_no: record.truckNo,
-        pump_id: record.pumpId||null,
-        amount: record.amount||0,
-        diesel_amount: record.dieselAmount??null,
-        cash_amount: record.cashAmount??null,
-        requested_by: record.requestedBy||null,
-        date: record.date,
-        pin: record.pin,
-        status: record.status||'open',
-        confirmed_amount: null, confirmed_reason: null, confirmed_at: null, confirmed_by: null,
-        trip_id: null, lr_no: null,
-        created_by: record.createdBy, created_at: record.createdAt,
-      };
+      const dbRow = dieselRequestInsertRow(record);
       let error = null;
       try { ({ error } = await supabase.from('mye_diesel_requests').insert(dbRow)); }
       catch(e) { error = { message: String(e?.message || e), code: 'NETWORK' }; }
