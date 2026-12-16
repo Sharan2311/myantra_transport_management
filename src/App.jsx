@@ -11,6 +11,7 @@ import { receiptClashes, receiptLabel } from "./bill_identity.js";
 import { lastEmployeeForVehicle } from "./emp_history.js";
 import { confirmedBlock, sameFormAlready } from "./diesel_create_guard.js";
 import { parsePumpSlipEntries } from "./pump_slip_parse.js";
+import { visiblePartyTrips } from "./party_trips.js";
 import { applyRequestToLoan, canAddToLoan, unattachedConfirmed, canCloseNoLoan, closeWithoutLoan } from "./diesel_loan.js";
 
 // One filled diesel-request form = one request. The lock stops a second click while the first is still saving; the id
@@ -15718,18 +15719,11 @@ function PartyPortal({trips, setTrips, employees, users, user, log, selectedFY, 
   const isFollowup = roles.includes("email_followup") || roles.includes("party_manager") || isOwner;
   const userId     = user?.username || user?.id || "";
 
-  // ── 2-day rule: party manager sees trips older than 2 days (not today/yesterday) ──
-  const twoDaysAgo = new Date(Date.now() - 2*24*60*60*1000).toISOString().split("T")[0];
-  // Apply FY + client filters
+  // Every party trip is listed, whatever its date, for every role (the old "older than 2 days" rule for the
+  // party manager was removed). Only the FY range and the selected client narrow it — see party_trips.js.
   const fyRange = selectedFY ? getFYRange(selectedFY) : null;
-  const allPartyTrips = (trips||[]).filter(t=>{
-    if(t.orderType!=="party") return false;
-    if(fyRange && (t.date<fyRange.start || t.date>fyRange.end)) return false;
-    if(selectedClient && (t.client||getDEFAULT_CLIENT())!==selectedClient) return false;
-    return true;
-  });
-  // Party manager only sees trips dated <= 2 days ago AND not paid
-  const partyTrips = isOwner ? allPartyTrips : allPartyTrips.filter(t => (t.date||"") <= twoDaysAgo);
+  const allPartyTrips = visiblePartyTrips(trips, {fyRange, selectedClient, defaultClient:getDEFAULT_CLIENT()});
+  const partyTrips = allPartyTrips;
 
   // Status-based categorization
   const PARTY_STATUSES = [
@@ -16397,8 +16391,7 @@ function PartyPortal({trips, setTrips, employees, users, user, log, selectedFY, 
         })}
       </div>
       <div style={{fontSize:11,color:C.muted,marginBottom:4}}>
-        {!isOwner && <>📅 Showing party trips older than 2 days · Paid trips auto-removed from queue</>}
-        {isOwner && <>📅 All party trips · Paid trips excluded</>}
+        <>📅 All party trips, any date · Paid trips excluded</>
       </div>
 
       <div style={{display:"flex",gap:8,alignItems:"center"}}>
