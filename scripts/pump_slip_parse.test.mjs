@@ -18,3 +18,13 @@ t("empty text -> clear error", () => assert.throws(() => parsePumpSlipEntries(""
 t("a single object (not an array) is accepted as one row", () => assert.equal(parsePumpSlipEntries(ROW).length, 1));
 t("broken JSON inside the array -> says the AI answer could not be read, so the user retries", () => assert.throws(() => parsePumpSlipEntries('[{"truckNo":"KA32D2753",,}]'), /could not be read/i));
 console.log(n + " tests passed");
+// A bank receipt (no truck rows) is flagged so the screen can read it as a payment instead.
+{
+  for (const txt of ["[]", "I see a bank receipt, no trucks."]) {
+    let err; try { parsePumpSlipEntries(txt); } catch (e) { err = e; }
+    assert.ok(err && err.noRows === true, txt);
+  }
+  let bad; try { parsePumpSlipEntries("[{\"a\": }]"); } catch (e) { bad = e; }
+  assert.ok(bad && !bad.noRows);
+  console.log("ok - no rows is flagged so a receipt can be tried as a payment");
+}
