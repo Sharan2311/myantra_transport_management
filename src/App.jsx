@@ -11,6 +11,7 @@ import { receiptClashes, receiptLabel } from "./bill_identity.js";
 import { lastEmployeeForVehicle } from "./emp_history.js";
 import { confirmedBlock, sameFormAlready } from "./diesel_create_guard.js";
 import { visiblePartyTrips } from "./party_trips.js";
+import { parsePumpSlipEntries } from "./pump_slip_parse.js";
 import { applyRequestToLoan, canAddToLoan, unattachedConfirmed, canCloseNoLoan, closeWithoutLoan } from "./diesel_loan.js";
 
 // One filled diesel-request form = one request. The lock stops a second click while the first is still saving; the id
@@ -13238,8 +13239,7 @@ function PumpSlipScanner({ pumps, trips, user, onResults }) {
       });
       const data = await resp.json();
       if (!resp.ok || data.error) throw new Error(data.error || "Server error");
-      const clean = data.text.replace(/```json|```/g,"").trim();
-      const entries = JSON.parse(clean);
+      const entries = parsePumpSlipEntries(data.text);   // tolerant: text around the JSON is ignored; no rows → clear message
 
       // Match by indent number first (exact), fallback to truck number
       // Dedup — if pump slip has same indent no or same truck no twice, keep first only
@@ -20727,8 +20727,7 @@ This was already dispensed — only delete if it was recorded in error.`;
               });
               const result = await resp.json();
               if(result.error) throw new Error(result.error);
-              const clean = (result.text||"").replace(/```json|```/g,"").trim();
-              const rows = JSON.parse(clean);
+              const rows = parsePumpSlipEntries(result.text);
               if(Array.isArray(rows)) allRows.push(...rows.map(r=>({
                 truckNo: String(r.truckNo||r.vehicle||"").replace(/\s+/g,"").toUpperCase(),
                 indentNo: String(r.indentNo||r.indent_no||"").trim(),
