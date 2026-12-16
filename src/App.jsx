@@ -23,6 +23,7 @@ import { isImportable, runPool } from "./drive_multi.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
 import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr, similarPayment } from "./utr_check.js";
 import { utrUsedMessage } from "./utr_anywhere.js";
+import { coverNegativeNet, mergeCover, coverText } from "./negative_net.js";
 import { includeInByEmployee, employeeStatement, statementHtml } from "./byemp_logic.js";
 import { employeeLoanBook, emptyBook, groupByOwner, loanReportHtml } from "./emp_loans_logic.js";
 import { draftStatus, searchAdvices } from "./advice_mail.js";
@@ -873,6 +874,18 @@ function calcNet(t, vehicle, confirmedDiesel) {
 // gated by this, regardless of net.
 const negativeNetNeedsApproval = (tripObj, vehicle, dieselAmt, user) =>
   user?.role!=="owner" && calcNet(tripObj, vehicle, dieselAmt).net < 0;
+
+// A trip whose net pay would be negative is covered from its own deductions first: tafal toward 0, then pouch toward 0
+// (shortage and loan recovery are never touched). Works for every user. Returns { trip, text } — text is "" when
+// nothing changed. What was taken is kept on the trip (trip.negCover) so it stays visible. Rules + tests: negative_net.js.
+const coverNegativeTrip = (tripObj, vehicle, dieselAmt, user) => {
+  const net = calcNet(tripObj, vehicle, dieselAmt).net;
+  if(!(net < 0)) return { trip: tripObj, text: "" };
+  const r = coverNegativeNet({ net, tafal: tripObj.tafal, pouch: tripObj.pouchBalance, pouchReleased: !!tripObj.pouchReleased });
+  if(!r.tafalCut && !r.pouchCut) return { trip: tripObj, text: "" };
+  const negCover = mergeCover(tripObj.negCover, r, { by: user?.username || "", at: nowTs() });
+  return { trip: { ...tripObj, tafal: r.tafal, pouchBalance: r.pouch, negCover }, text: coverText(r) };
+};
 
 const mkTrip = (o) => ({
   id:uid(), type:"outbound", lrNo:"", diNo:"", truckNo:"", grNo:"",
@@ -2864,8 +2877,16 @@ function AppMain() {
   //    the request → the trip → the excess-diesel wallet debit (when diesel makes net pay negative, exactly like the
   //    normal trip save). A non-owner's attach that leaves net negative also flags the trip "pending approval".
   const attachRequestToTrip = async (r, tr, why = "") => {
-    const {updReq, updTrip: t0, xd} = attachPatch(r, tr, {by: user?.username || "system", createdAt: nowTs(), today: today()});
+    const _ap = attachPatch(r, tr, {by: user?.username || "system", createdAt: nowTs(), today: today()});
+    const {updReq, updTrip: t0} = _ap;
+    let xd = _ap.xd;
     let updTrip = t0;
+    {const _cv = coverNegativeTrip(updTrip, (vehicles||[]).find(v=>v.truckNo===updTrip.truckNo), updTrip.dieselEstimate, user);
+    if(_cv.text) {
+      updTrip = _cv.trip; log("NEGATIVE NET COVERED", `LR:${updTrip.lrNo||"—"} ${updTrip.truckNo} — ${_cv.text}`);
+      // the wallet debit is only for what tafal and pouch could not cover
+      xd = attachPatch(r, {...tr, tafal:updTrip.tafal}, {by: user?.username || "system", createdAt: nowTs(), today: today()}).xd;
+    }}
     if(negativeNetNeedsApproval(updTrip, (vehicles||[]).find(v=>v.truckNo===updTrip.truckNo), updTrip.dieselEstimate, user))
       updTrip = {...updTrip, pendingApproval:true, pendingApprovalBy:user.username, pendingApprovalAt:nowTs()};
     setDieselRequests(p => p.map(x => x.id===r.id ? updReq : x));
@@ -4986,6 +5007,8 @@ Rules:
         };
         // Negative-net check — non-owner saves flag for approval rather than
         // being blocked outright; the trip still saves with these values.
+        {const _cv = coverNegativeTrip(trip, (vehicles||[]).find(v=>v.truckNo===trip.truckNo), trip.dieselEstimate, user);
+        if(_cv.text) { Object.assign(trip, _cv.trip); log("NEGATIVE NET COVERED", `LR:${trip.lrNo||"—"} ${trip.truckNo} — ${_cv.text}`); }}
         if(negativeNetNeedsApproval(trip, (vehicles||[]).find(v=>v.truckNo===trip.truckNo), trip.dieselEstimate, user)) {
           trip.pendingApproval = true;
           trip.pendingApprovalBy = user.username;
@@ -5273,6 +5296,8 @@ Rules:
         };
         // Negative-net check — non-owner saves flag for approval rather than
         // being blocked outright; the trip still saves with these values.
+        {const _cv = coverNegativeTrip(trip, (vehicles||[]).find(v=>v.truckNo===trip.truckNo), trip.dieselEstimate, user);
+        if(_cv.text) { Object.assign(trip, _cv.trip); log("NEGATIVE NET COVERED", `LR:${trip.lrNo||"—"} ${trip.truckNo} — ${_cv.text}`); }}
         if(negativeNetNeedsApproval(trip, (vehicles||[]).find(v=>v.truckNo===trip.truckNo), trip.dieselEstimate, user)) {
           trip.pendingApproval = true;
           trip.pendingApprovalBy = user.username;
@@ -9146,6 +9171,8 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
       assignedEmpId: f.assignedEmpId||"",
       createdBy:user.username, createdAt:nowTs(),
     });
+    {const _cv = coverNegativeTrip(t, (vehicles||[]).find(v=>v.truckNo===t.truckNo), t.dieselEstimate, user);
+    if(_cv.text) { Object.assign(t, _cv.trip); log("NEGATIVE NET COVERED", `LR:${t.lrNo||"—"} ${t.truckNo} — ${_cv.text}`); }}
     if(negativeNetNeedsApproval(t, (vehicles||[]).find(v=>v.truckNo===t.truckNo), t.dieselEstimate, user)) {
       t.pendingApproval = true;
       t.pendingApprovalBy = user.username;
@@ -9268,7 +9295,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
     setF(blankForm()); setAddSheet(false); setWasScanned(false);
   };
 
-  const saveEdit = () => {
+  const saveEditCore = (editSheet) => { // param shadows the state on purpose: the negative-net cover below rewrites it for the rest of the save
     // Freeze check — settled trips cannot be edited (except by owner)
     const origTrip = trips.find(t=>t.id===editSheet.id);
     if(origTrip?.driverSettled && user.role !== "owner") {
@@ -9359,6 +9386,14 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
     // restricted by this. A non-owner save (only reachable here for a trip
     // that wasn't already pending — see the freeze check above) gets
     // flagged if the final net they're about to save is negative.
+    // ── Negative net: cover from tafal, then pouch (every user). editSheet is this save's own copy (see saveEditCore).
+    {const _cv = coverNegativeTrip({...editSheet, qty:+editSheet.qty, givenRate:blendedGivenRate, diLines:savedLines, advance:+editSheet.advance, tafal:+editSheet.tafal,
+        shortageRecovery:+editSheet.shortageRecovery||0, loanRecovery:+editSheet.loanRecovery||0, pouchBalance:+editSheet.pouchBalance||0, dieselEstimate:_liveDieselEst},
+        (vehicles||[]).find(v=>v.truckNo===editSheet.truckNo), _liveDieselEst, user);
+    if(_cv.text) {
+      editSheet = {...editSheet, tafal:_cv.trip.tafal, pouchBalance:_cv.trip.pouchBalance, negCover:_cv.trip.negCover};
+      log("NEGATIVE NET COVERED", `LR:${editSheet.lrNo||"—"} ${editSheet.truckNo} — ${_cv.text}`);
+    }}
     const _finalTripForNetCheck = {...editSheet, qty:+editSheet.qty, givenRate:blendedGivenRate, diLines:savedLines, advance:+editSheet.advance, tafal:+editSheet.tafal, dieselEstimate:_liveDieselEst, shortageRecovery:+editSheet.shortageRecovery||0, loanRecovery:+editSheet.loanRecovery||0};
     const _needsApproval = user.role!=="owner" && negativeNetNeedsApproval(_finalTripForNetCheck, (vehicles||[]).find(v=>v.truckNo===editSheet.truckNo), _liveDieselEst, user);
     setTrips(p => p.map(t => t.id===editSheet.id ? {
@@ -9570,6 +9605,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
     log("EDIT TRIP", `LR:${editSheet.lrNo} ${editSheet.truckNo}`);
     setEditSheet(null);
   };
+  const saveEdit = () => saveEditCore(editSheet);
 
   const deleteTrip = async (t) => {
     // ── 1. Cascade: remove any indents/alerts linked to this trip ──────────
@@ -10300,6 +10336,9 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
                     <div style={{display:"flex",gap:5,flexWrap:"wrap",alignItems:"center"}}>
                       {t.tafal>0     && <Badge label={"TAFAL ₹"+t.tafal}     color={C.purple} />}
                       {t.pouchBalance>0 && <Badge label={"Pouch ₹"+t.pouchBalance} color={C.orange} />}
+                      {t.negCover && coverText(t.negCover) && <span title={coverText(t.negCover)+(t.negCover.by?" · "+t.negCover.by:"")+(t.negCover.at?" · "+t.negCover.at:"")}
+                        style={{background:"#fef3c7",color:"#92400e",border:"1px solid #fcd34d",borderRadius:6,padding:"1px 6px",fontSize:10,fontWeight:700}}>
+                        ⚖ Covered: {[t.negCover.tafalCut>0&&"tafal −₹"+t.negCover.tafalCut, t.negCover.pouchCut>0&&"pouch −₹"+t.negCover.pouchCut].filter(Boolean).join(", ")}</span>}
                       {/* Warn if loan deduction not yet applied on this trip */}
                       {(()=>{
                         if(t.loanRecovery>0||t.driverSettled) return null;
@@ -10980,7 +11019,9 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
                             receiptFilePath:"", receiptUploadedAt:"",
                             createdBy:user.username, createdAt:nowTs(),
                           });
-                          if(negativeNetNeedsApproval(t, (vehicles||[]).find(v=>v.truckNo===t.truckNo), t.dieselEstimate, user)) {
+                          {const _cv = coverNegativeTrip(t, (vehicles||[]).find(v=>v.truckNo===t.truckNo), t.dieselEstimate, user);
+    if(_cv.text) { Object.assign(t, _cv.trip); log("NEGATIVE NET COVERED", `LR:${t.lrNo||"—"} ${t.truckNo} — ${_cv.text}`); }}
+    if(negativeNetNeedsApproval(t, (vehicles||[]).find(v=>v.truckNo===t.truckNo), t.dieselEstimate, user)) {
                             t.pendingApproval = true;
                             t.pendingApprovalBy = user.username;
                             t.pendingApprovalAt = nowTs();
