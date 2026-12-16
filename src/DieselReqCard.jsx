@@ -121,3 +121,28 @@ export function DieselOwnerTools({ r, C, fmt, pumpOwedAmount, canLoan, canClose,
     </div>
   );
 }
+
+// Shown right after a request is created (main Diesel screen and the fast /diesel page, so both look the same):
+// vehicle number and amount highlighted, the request (indent) number, and the PIN for the driver.
+export function DieselPinReveal({ r, C, fmt, onDismiss }) {
+  const cash = r.cashAmount ?? 0;
+  const diesel = r.dieselAmount ?? Math.max(0, (r.amount || 0) - cash);
+  return (
+    <div style={{ background: C.teal + "11", border: `2px solid ${C.teal}`, borderRadius: 12, padding: "16px", textAlign: "center" }}>
+      <div style={{ fontWeight: 900, fontSize: 26, color: C.text, letterSpacing: 1 }}>{r.truckNo}</div>
+      <div style={{ fontWeight: 800, fontSize: 20, color: C.orange, marginTop: 2 }}>{fmt(r.amount)}</div>
+      <div style={{ color: C.muted, fontSize: 12, marginTop: 2 }}>⛽ Diesel {fmt(diesel)} · 💵 Cash {fmt(cash)}</div>
+      <div style={{ color: C.muted, fontSize: 11, margin: "10px 0 4px" }}>INDENT #{r.indentNo} · DRIVER PIN</div>
+      <div style={{ fontFamily: "monospace", fontSize: 44, fontWeight: 800, color: C.teal, letterSpacing: 10 }}>{r.pin}</div>
+      <div style={{ color: C.muted, fontSize: 11, marginTop: 8, lineHeight: 1.5 }}>
+        Tell this PIN to the driver before he leaves.<br />
+        Pump must enter this PIN to confirm diesel dispensed.
+      </div>
+      <div style={{ background: C.orange + "11", border: `1px solid ${C.orange}33`, borderRadius: 8, padding: "8px 10px", marginTop: 8, fontSize: 11, color: C.orange, textAlign: "left", lineHeight: 1.5 }}>
+        ⚠ Verify Diesel {fmt(diesel)} and Cash {fmt(cash)} totals are correct before sharing PIN.<br />
+        Once pump confirms with PIN, amounts are locked.
+      </div>
+      {onDismiss && <button onClick={onDismiss} style={{ marginTop: 10, background: "none", border: `1.5px solid ${C.muted}`, color: C.muted, borderRadius: 8, padding: "6px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Dismiss</button>}
+    </div>
+  );
+}
