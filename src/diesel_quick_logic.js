@@ -43,3 +43,13 @@ export const deductionWarning = (v) => {
   if (loanBal <= 0 && shortageBal <= 0) return null;
   return { loanBal, shortageBal, loanDeduct: loanBal > 0 ? +v.deduct_per_trip || 0 : 0, shortageDeduct: shortageBal > 0 ? +v.shortage_deduct_per_trip || 0 : 0 };
 };
+
+// Sign-in on /diesel itself. Same rule as the main app's login screen: user name matched ignoring case, PIN exact, an inactive
+// user cannot sign in. rows = mye_users rows that matched the typed name. Returns { user } or { error }.
+export function loginFromRows(rows, pin) {
+  const list = rows || [];
+  const hit = list.find((u) => u.pin === pin && u.active !== false);
+  if (hit) return { user: { id: hit.id, name: hit.name, username: hit.username, pin: hit.pin, role: hit.role, active: hit.active, createdAt: hit.created_at,
+    assignedClients: hit.assigned_clients || [], assignedEmployeeId: hit.assigned_employee_id || "", assignedPumpId: hit.assigned_pump_id || "" } };
+  return { error: list.find((u) => u.active !== false) ? "Wrong PIN. Try again." : "Username not found. Check spelling." };
+}
