@@ -19,6 +19,7 @@ export const mergeCover = (prev, cut, { by = "", at = "" } = {}) => {
   if (!cut || (!cut.tafalCut && !cut.pouchCut)) return prev || null;
   const p = prev || {};
   return {
+    ...p,
     tafalCut: Math.round(((p.tafalCut || 0) + cut.tafalCut) * 100) / 100,
     pouchCut: Math.round(((p.pouchCut || 0) + cut.pouchCut) * 100) / 100,
     short: cut.short, by, at,
@@ -27,9 +28,13 @@ export const mergeCover = (prev, cut, { by = "", at = "" } = {}) => {
 
 const rs = (x) => "₹" + Math.round(n(x)).toLocaleString("en-IN");
 export const coverText = (c) => {
-  if (!c || (!c.tafalCut && !c.pouchCut)) return "";
+  if (!c) return "";
+  const emp = +c.employeeCovered || 0;
+  if (!c.tafalCut && !c.pouchCut && !emp) return "";
   const parts = [];
   if (c.tafalCut) parts.push(`tafal reduced by ${rs(c.tafalCut)}`);
   if (c.pouchCut) parts.push(`pouch reduced by ${rs(c.pouchCut)}`);
-  return `Net was negative: ${parts.join(", ")}` + (c.short > 0 ? `; still short ${rs(c.short)}` : "; trip now covered");
+  if (emp) parts.push(`${rs(emp)} taken from the employee's other trips (${(c.employeeFrom || []).map((f) => `LR ${f.lrNo} ${rs(f.amount)}`).join(", ")})`);
+  const left = Math.max(0, (+c.short || 0) - emp);
+  return `Net was negative: ${parts.join(", ")}` + (left > 0 ? `; still short ${rs(left)}` : "; trip now covered");
 };
