@@ -1,7 +1,7 @@
 // Run: node scripts/diesel_quick.test.mjs — rules of the fast /diesel request page.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { DIESEL_REQUEST_ROLES, canRequestDiesel, isQuickRoute, mapRequestRow, nextIndentFrom, pickPin, validateRequest, deductionWarning } from "../src/diesel_quick_logic.js";
+import { DIESEL_REQUEST_ROLES, canRequestDiesel, isQuickRoute, mapRequestRow, nextIndentFrom, pickPin, validateRequest, deductionWarning, loginFromRows } from "../src/diesel_quick_logic.js";
 import { confirmedBlock, sameFormAlready } from "../src/diesel_create_guard.js";
 let k = 0; const t = (name, fn) => { fn(); k++; console.log("ok -", name); };
 t("roles that may request = roles with the diesel permission in App.jsx (no drift)", () => {
@@ -44,4 +44,18 @@ t("deduction warning: none, loan, shortage", () => {
   assert.equal(deductionWarning({ loan: 1000, loan_recovered: 1000 }), null);
   assert.deepEqual(deductionWarning({ loan: 5000, loan_recovered: 1000, deduct_per_trip: 500, shortage_owed: 300, shortage_recovered: 0, shortage_deduct_per_trip: 100 }), { loanBal: 4000, shortageBal: 300, loanDeduct: 500, shortageDeduct: 100 });
 });
+
+// ---- sign-in on /diesel (same rule as the main app's login) ----
+{
+  const rows = [{ id: "u1", name: "Ravi", username: "Ravi", pin: "1234", role: "operator", active: true, created_at: "x", assigned_clients: ["a"] },
+                { id: "u2", name: "Off", username: "off", pin: "9999", role: "operator", active: false }];
+  const ok = loginFromRows(rows, "1234");
+  assert.equal(ok.user.username, "Ravi"); assert.equal(ok.user.role, "operator"); assert.deepEqual(ok.user.assignedClients, ["a"]);
+  assert.equal(ok.user.assignedEmployeeId, "");
+  assert.equal(loginFromRows(rows, "0000").error, "Wrong PIN. Try again.");
+  assert.equal(loginFromRows([rows[1]], "9999").error, "Username not found. Check spelling.");   // inactive = cannot sign in
+  assert.equal(loginFromRows([], "1234").error, "Username not found. Check spelling.");
+  assert.equal(loginFromRows(null, "1").error, "Username not found. Check spelling.");
+  k++;
+}
 console.log(k + " tests passed");

@@ -13,7 +13,7 @@ import { DieselReqCard, DieselPinReveal } from "./DieselReqCard.jsx";
 import { receiptLabel } from "./bill_identity.js";
 import { hasBill } from "./diesel_by_day.js";
 import { pumpOwedAmount } from "./diesel_owed.js";
-import { canRequestDiesel, mapRequestRow, nextIndentFrom, pickPin, validateRequest, deductionWarning } from "./diesel_quick_logic.js";
+import { canRequestDiesel, loginFromRows, mapRequestRow, nextIndentFrom, pickPin, validateRequest, deductionWarning } from "./diesel_quick_logic.js";
 
 const today = () => new Date().toISOString().split("T")[0];
 const uid = () => Math.random().toString(36).slice(2, 9).toUpperCase();
@@ -29,7 +29,8 @@ const inp = { width: "100%", boxSizing: "border-box", background: C.bg, border: 
 export default function DieselQuick() {
   const [boot, setBoot] = useState({ state: "loading", error: "" });
   const [pumps, setPumps] = useState([]);
-  const user = useRef(savedUser()).current;
+  const [user, setUser] = useState(savedUser());
+  const [lu, setLu] = useState(""), [lp, setLp] = useState(""), [lerr, setLerr] = useState(""), [lbusy, setLbusy] = useState(false);
   const [truck, setTruck] = useState("");
   const [diesel, setDiesel] = useState("");
   const [cash, setCash] = useState("");
@@ -139,11 +140,39 @@ export default function DieselQuick() {
     } finally { clearTimeout(slowT); inFlight.current = false; setBusy(false); setSlow(false); }
   };
 
-  if (!user) return <div style={page}><div style={card}><b>Please sign in first.</b><div style={{ marginTop: 8, color: C.muted, fontSize: 14 }}>Open the main app once on this phone and log in. Then come back here.</div><a href="/" style={{ color: C.blue, display: "inline-block", marginTop: 12 }}>Open main app →</a></div></div>;
-  if (!canRequestDiesel(user)) return <div style={page}><div style={card}><b>Not allowed.</b><div style={{ marginTop: 8, color: C.muted, fontSize: 14 }}>Your login cannot create diesel requests.</div></div></div>;
   if (boot.state === "loading") return <div style={page}><div style={card}>Loading…</div></div>;
   if (boot.state === "error") return <div style={page}><div style={card}><b style={{ color: C.red }}>Could not start</b><div style={{ margin: "8px 0", fontSize: 14 }}>{boot.error}</div><button onClick={start} style={{ ...inp, background: C.blue, color: "#fff", border: "none", fontWeight: 700 }}>Try again</button></div></div>;
 
+  const signIn = async () => {
+    const un = lu.trim();
+    if (!un || !lp) { setLerr("Enter username and PIN."); return; }
+    setLbusy(true); setLerr("");
+    try {
+      const { data, error } = await supabase.from("mye_users").select("*").ilike("username", un);
+      if (error) throw new Error(error.message);
+      const r = loginFromRows(data, lp);
+      if (r.error) { setLerr(r.error); return; }
+      try { localStorage.setItem("mye_user", JSON.stringify(r.user)); } catch (_) {}   // same key as the main app: signed in there too
+      setUser(r.user);
+      try { DB.logActivity({ id: uid(), user: r.user.username, role: r.user.role, action: "LOGIN", detail: `${r.user.name} signed in (diesel page)`, time: nowTs() }); } catch (_) {}
+    } catch (e) { setLerr("Cannot reach database. Check internet connection. (" + (e?.message || e) + ")"); }
+    finally { setLbusy(false); }
+  };
+  if (!user) return (
+    <div style={page}><div style={card}>
+      <div style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>⛽ Diesel Request</div>
+      <div style={{ fontSize: 12, color: C.muted, marginBottom: 12 }}>{RC.companyName || ""} · sign in</div>
+      <div style={lab}>Username</div>
+      <input value={lu} onChange={(e) => setLu(e.target.value)} autoCapitalize="none" autoCorrect="off" style={{ ...inp, marginBottom: 10 }} />
+      <div style={lab}>PIN</div>
+      <input value={lp} onChange={(e) => setLp(e.target.value)} type="password" inputMode="numeric" onKeyDown={(e) => { if (e.key === "Enter") signIn(); }} style={{ ...inp, marginBottom: 10 }} />
+      {lerr && <div style={{ color: C.red, fontWeight: 700, fontSize: 13, marginBottom: 10 }}>{lerr}</div>}
+      <button onClick={signIn} disabled={lbusy} style={{ ...inp, background: lbusy ? C.muted : C.teal, color: "#fff", border: "none", fontWeight: 800 }}>{lbusy ? "Signing in…" : "Sign in"}</button>
+      <a href="/" style={{ color: C.blue, display: "inline-block", marginTop: 12, fontSize: 13 }}>main app →</a>
+    </div></div>
+  );
+
+  if (!canRequestDiesel(user)) return <div style={page}><div style={card}><b>Not allowed.</b><div style={{ marginTop: 8, color: C.muted, fontSize: 14 }}>Your login cannot create diesel requests.</div></div></div>;
   const w = deductionWarning(veh);
   const total = (+diesel || 0) + (+cash || 0);
   return (
