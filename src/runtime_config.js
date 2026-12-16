@@ -73,7 +73,7 @@ export const RC = {
 };
 
 // ── Load everything from admin DB ───────────────────────────────────────────
-export async function loadRuntimeConfig() {
+export async function loadRuntimeConfig(opts = {}) {
   try {
     // Fetch client + features in parallel (required for boot)
     // Scan count is optional — fetched separately so it doesn't block boot
@@ -93,7 +93,7 @@ export async function loadRuntimeConfig() {
 
     // Scan count — non-blocking, fetched after boot if slow
     let scanCount = 0;
-    try {
+    if (!opts.skipScanCount) try {
       const som = new Date();
       som.setDate(1); som.setHours(0,0,0,0);
       const scanRes = await Promise.race([

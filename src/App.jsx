@@ -13359,7 +13359,7 @@ Rules:
 - Include ALL truck rows even if advance is 0
 Return ONLY the JSON array, no other text.`;
 
-function PumpSlipScanner({ pumps, trips, user, onResults }) {
+function PumpSlipScanner({ pumps, trips, user, onResults, pumpId, onPayment }) {
   const inputRef = useRef(null);
   const [state, setState] = useState("idle"); // idle|reading|scanning|done|error
   const [error, setError] = useState("");
@@ -13454,7 +13454,7 @@ function PumpSlipScanner({ pumps, trips, user, onResults }) {
           trip: trip||null,
           truckMismatch,
           matchedBy,
-          pumpId: pumps.length===1 ? pumps[0].id : "",  // auto-select only if exactly 1 pump
+          pumpId: pumps.length===1 ? pumps[0].id : (pumpId||""),  // exactly 1 pump -> that one; else what was chosen at the top
           include: !!trip && !truckMismatch,
           noIndentOnLR,
         };
@@ -13470,6 +13470,23 @@ function PumpSlipScanner({ pumps, trips, user, onResults }) {
       setState("done");
       logScan("payment_scan", true, data._costInr||0);
     } catch(e) {
+      // No truck rows: this may be a bank payment receipt. Read it as a payment (same double-checked reference read
+      // as Payments → Scan Payment) and hand it to the screen to confirm. Never saved from here.
+      if(e && e.noRows && onPayment) {
+        try {
+          const pr = await fetch("/.netlify/functions/scan-payment", {
+            method:"POST", headers:{"Content-Type":"application/json"},
+            body: JSON.stringify({ base64, anthropicKey: RC.anthropicKey, mediaType: file.type||"image/jpeg" }),
+          });
+          const pay = await pr.json();
+          if(pay.error) throw new Error(pay.error);
+          logScan("payment_scan", true, pay._costInr||0);
+          onPayment(pay); setState("idle"); return;
+        } catch(e2) {
+          setError("This is not a pump slip, and as a bank receipt it could not be read: " + (e2.message||e2) + " Record it with Payments → Record Manually.");
+          setState("error"); logScan("payment_scan", false, 0); return;
+        }
+      }
       setError("Could not read slip: " + e.message); setState("error");
       logScan("payment_scan", false, 0);
     }
@@ -18277,6 +18294,8 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
   const [scanSheet,   setScanSheet]   = useState(false);
   const [scanResults, setScanResults] = useState(null);
   const [scanSummary, setScanSummary] = useState(null);
+  const [scanPump, setScanPump] = useState("");    // pump chosen at the top of the Scan sheet (before anything is scanned)
+  const [scanPay, setScanPay] = useState(null);      // a bank receipt read in the Scan sheet, waiting for the owner to confirm
   const [confirmFlow, setConfirmFlow] = useState(null);
   const [payPumpId,   setPayPumpId]   = useState(null);
   const [payAmt,      setPayAmt]      = useState("");
@@ -19318,6 +19337,30 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
     } finally { payLock.current = false; }
   };
 
+  // Bank receipt read in the Scan sheet -> pump payment. Same checks as the Payments form: UTR used nowhere else
+  // (and it says where), saved to the database BEFORE it shows, and a failed save is shown.
+  const savePumpPaymentFromScan = async () => {
+    if(payLock.current || !scanPay) return;
+    if(user.role !== "owner") { alert("Only the owner can record pump payments."); return; }
+    const pid = pumps.length===1 ? pumps[0].id : scanPump;
+    if(!pid) { alert("Select the pump this payment was made to (at the top) before recording it."); return; }
+    const amount = +scanPay.amount, utr = String(scanPay.referenceNo||"").trim();
+    if(!(amount > 0) || !utr) { alert("The receipt did not give an amount and a reference. Record it with Payments → Record Manually."); return; }
+    const payment = { id:uid(), pumpId:pid, amount, utr, date:scanPay.paymentDate||today(), paidTo:String(scanPay.paidTo||"").trim(), note:"", createdBy:user.username, createdAt:nowTs() };
+    payLock.current = true;
+    try {
+      const chk = await utrElsewhere(utr);
+      if (chk.failed) { log("UTR CHECK FAILED", utr); alert(`🚫 Could not check UTR ${utr}\n\nThe database could not be reached to make sure this reference was not already used. Check your connection and try again. Nothing was saved.`); return; }
+      if (chk.msg) { alert("🚫 Duplicate UTR\n\n" + chk.msg + "\n\nNothing was saved."); return; }
+      try { await DB.savePumpPayment(payment); }
+      catch (e) { alert("🚫 The payment was NOT saved.\n" + (e?.message || e) + "\n\nNothing was recorded. Try again."); return; }
+      setPumpPayments(prev => [payment, ...(prev||[])]);
+      log("PUMP PAYMENT", `${pumps.find(p=>p.id===pid)?.name} ₹${fmt(amount)} UTR: ${utr} · ${payment.date} (scanned receipt)`);
+      setScanPay(null);
+      alert(`✅ Payment recorded: ₹${fmt(amount)} to ${pumps.find(p=>p.id===pid)?.name}`);
+    } finally { payLock.current = false; }
+  };
+
   const deletePumpPayment = async (id) => {
     setPumpPayments(prev => prev.filter(p => p.id !== id));
     await DB.deletePumpPayment(id);
@@ -20229,6 +20272,12 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
               )}
             </div>
 
+            {!viewOnly && (
+              <a href="/diesel" style={{display:"block",textAlign:"center",background:C.orange+"18",border:`1.5px solid ${C.orange}`,borderRadius:10,padding:"10px 12px",
+                color:C.orange,fontWeight:800,fontSize:13,textDecoration:"none"}}>
+                ⚡ Fast request page — use this on mobile network (open it once and add to Home Screen)
+              </a>
+            )}
             {/* Create request form */}
             {!viewOnly && (
               <div style={{background:C.card,borderRadius:12,padding:"14px 16px",
@@ -21911,7 +21960,7 @@ This was already dispensed — only delete if it was recorded in error.`;
 
       {/* ── SCAN PUMP SLIP SHEET ── */}
       {scanSheet && (
-        <Sheet title="📷 Scan Pump Slip" onClose={()=>{setScanSheet(false);setScanResults(null);setScanSummary(null);}}>
+        <Sheet title="📷 Scan Pump Slip / Payment Receipt" onClose={()=>{setScanSheet(false);setScanResults(null);setScanSummary(null);setScanPay(null);}}>
 
           {/* Pump selector at top — set default for all scan entries */}
           {pumps.length > 1 && !scanSummary && (
@@ -21920,9 +21969,10 @@ This was already dispensed — only delete if it was recorded in error.`;
                 ⛽ SELECT PUMP FOR THIS SLIP
               </div>
               <select
-                value={scanResults?.[0]?.pumpId||""}
+                value={scanPump}
                 onChange={e=>{
                   const pid=e.target.value;
+                  setScanPump(pid);
                   setScanResults(p=>p?p.map(r=>({...r,pumpId:pid})):p);
                 }}
                 style={{background:C.bg,border:"1.5px solid "+C.orange,borderRadius:8,
@@ -21930,7 +21980,7 @@ This was already dispensed — only delete if it was recorded in error.`;
                 <option value="">— Select pump —</option>
                 {pumps.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
               </select>
-              {(!scanResults?.[0]?.pumpId) && (
+              {(!scanPump) && (
                 <div style={{color:C.orange,fontSize:11,marginTop:4}}>
                   ⚠ Select pump before scanning or saving
                 </div>
@@ -21969,8 +22019,27 @@ This was already dispensed — only delete if it was recorded in error.`;
 
           {!scanSummary && <PumpSlipScanner
             pumps={pumps} trips={trips} user={user}
-            onResults={results => setScanResults(results)}
+            pumpId={scanPump}
+            onResults={results => { setScanPay(null); setScanResults(results); }}
+            onPayment={pay => { setScanResults(null); setScanPay(pay); }}
           />}
+          {!scanSummary && scanPay && (()=>{
+            const pid = pumps.length===1 ? pumps[0].id : scanPump;
+            const pumpName = pumps.find(p=>p.id===pid)?.name;
+            return (
+            <div style={{marginTop:16,background:C.bg,border:"1.5px solid "+C.teal,borderRadius:12,padding:"12px 14px",display:"flex",flexDirection:"column",gap:6}}>
+              <div style={{color:C.text,fontWeight:800,fontSize:14}}>💳 Bank payment receipt</div>
+              <div style={{fontSize:20,fontWeight:800,color:C.teal}}>₹{fmt(+scanPay.amount||0)}</div>
+              <div style={{fontSize:12,color:C.muted}}>UTR / reference: <b style={{color:C.text}}>{scanPay.referenceNo}</b></div>
+              <div style={{fontSize:12,color:C.muted}}>Paid to: <b style={{color:C.text}}>{scanPay.paidTo||"—"}</b> · {scanPay.paymentDate||"—"}</div>
+              <div style={{fontSize:12,fontWeight:700,color:pid?C.green:C.orange}}>{pid ? "Pump: "+pumpName : "⚠ Select the pump at the top first"}</div>
+              {user.role!=="owner" && <div style={{fontSize:12,color:C.red}}>Only the owner can record pump payments.</div>}
+              <div style={{display:"flex",gap:8}}>
+                <Btn onClick={savePumpPaymentFromScan} color={C.teal} full>Record payment</Btn>
+                <Btn onClick={()=>setScanPay(null)} color={C.muted}>Discard</Btn>
+              </div>
+            </div>);
+          })()}
           {!scanSummary && scanResults && (()=>{
             const greenList   = scanResults.filter(r=>r.trip&&!r.truckMismatch&&!r.amountMismatch&&!r.indentMismatch);
             const mismatchList= scanResults.filter(r=>!r.trip||r.truckMismatch||r.amountMismatch||r.indentMismatch);

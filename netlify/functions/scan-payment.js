@@ -60,8 +60,8 @@ const STRONG_MODEL = "claude-sonnet-5-5"; // only asked when the two cheap reads
 
 // Tie-break: the strong read of the reference must pass its own checks AND equal one of the two cheap reads.
 // -> { ok:true, referenceNo } | { ok:false, why }
-const arbitrateReference = (full, cheapRef, strongRef) => {
-  if (!strongRef) return { ok: false, why: "the tie-break read failed" };
+const arbitrateReference = (full, cheapRef, strongRef, strongWhy) => {
+  if (!strongRef) return { ok: false, why: "the tie-break read failed" + (strongWhy ? " — " + strongWhy : "") };
   const self = reconcileReference({ referenceNo: strongRef.referenceNo }, strongRef);
   if (!self.ok) return { ok: false, why: "tie-break read unclear: " + self.why };
   const s = normRef(strongRef.referenceNo);
@@ -91,9 +91,29 @@ const askModel = async (apiKey, model, base64, mediaType, text) => {
   return { response, data };
 };
 
-const parseJson = (data) => {
-  const text = (data && data.content || []).find(b => b.type === "text")?.text || "";
-  try { return JSON.parse(text.replace(/```json|```/g, "").trim()); } catch (e) { return null; }
+// First complete JSON object in the model's text. The models sometimes add a sentence before or after the JSON, which
+// made a strict JSON.parse fail and the whole scan "fail". String-aware, so braces inside values do not confuse it.
+const extractJsonObject = (text) => {
+  const t = String(text || "").replace(/```json|```/g, "");
+  for (let i = t.indexOf("{"); i >= 0 && i < t.length; i = t.indexOf("{", i + 1)) {
+    let depth = 0, inStr = false, esc = false;
+    for (let j = i; j < t.length; j++) {
+      const c = t[j];
+      if (inStr) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === '"') inStr = false; continue; }
+      if (c === '"') inStr = true;
+      else if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) { try { return JSON.parse(t.slice(i, j + 1)); } catch (e) { break; } }
+    }
+  }
+  return null;
+};
+const parseJson = (data) => extractJsonObject((data && data.content || []).find(b => b.type === "text")?.text || "");
+
+// Why a model call gave nothing usable — shown in the error so a failure can be understood, not guessed at.
+const callWhy = (call) => {
+  if (!call || !call.response) return "no response";
+  if (!call.response.ok || (call.data && call.data.error)) return `API ${call.response.status}${call.data && call.data.error ? ": " + (call.data.error.message || call.data.error.type || "error") : ""}`;
+  return "reply had no readable JSON";
 };
 
 const costOf = (data, model) => {
@@ -105,6 +125,7 @@ const costOf = (data, model) => {
 
 exports.reconcileReference = reconcileReference;
 exports.arbitrateReference = arbitrateReference;
+exports.extractJsonObject = extractJsonObject;
 
 exports.handler = async (event) => {
   if (event.httpMethod !== "POST") {
@@ -162,7 +183,8 @@ exports.handler = async (event) => {
       const strong = await askModel(apiKey, STRONG_MODEL, base64, mediaType, REF_PROMPT);
       _costInr += costOf(strong.data, STRONG_MODEL);
       usedModel = STRONG_MODEL;
-      rec = arbitrateReference(parsed, refRead, strong.response.ok ? parseJson(strong.data) : null);
+      const strongRead = strong.response.ok ? parseJson(strong.data) : null;
+      rec = arbitrateReference(parsed, refRead, strongRead, strongRead ? "" : callWhy(strong));
     }
     if (!rec.ok) {
       console.error("[scan-payment] reference not trusted:", rec.why);
