@@ -7,7 +7,12 @@ import { loadRuntimeConfig, RC, isPaymentDue } from "./runtime_config.js";
 import { initSupabase, supabase } from "./supabase.js";
 import { DB } from "./db.js";
 import { startDiag } from "./form_diag.js";
-import { confirmedBlock, sameFormAlready } from "./diesel_create_guard.js";
+import { createBlock } from "./diesel_create_guard.js";
+import { C, fmt } from "./theme.js";
+import { DieselReqCard, DieselPinReveal } from "./DieselReqCard.jsx";
+import { receiptLabel } from "./bill_identity.js";
+import { hasBill } from "./diesel_by_day.js";
+import { pumpOwedAmount } from "./diesel_owed.js";
 import { canRequestDiesel, mapRequestRow, nextIndentFrom, pickPin, validateRequest, deductionWarning } from "./diesel_quick_logic.js";
 
 const today = () => new Date().toISOString().split("T")[0];
@@ -16,10 +21,10 @@ const nowTs = () => new Date().toLocaleString("en-IN", { dateStyle: "short", tim
 const inr = (n) => "₹" + (+n || 0).toLocaleString("en-IN");
 const savedUser = () => { try { const s = localStorage.getItem("mye_user"); return s ? JSON.parse(s) : null; } catch { return null; } };
 
-const page = { minHeight: "100vh", background: "#0d1b2a", color: "#fff", fontFamily: "system-ui,-apple-system,sans-serif", padding: 14 };
-const card = { background: "#16263a", borderRadius: 14, padding: 14, maxWidth: 480, margin: "0 auto 12px" };
-const lab = { fontSize: 11, fontWeight: 700, letterSpacing: 1, color: "#9fb3c8", marginBottom: 4, textTransform: "uppercase" };
-const inp = { width: "100%", boxSizing: "border-box", background: "#0d1b2a", border: "1.5px solid #2c4560", borderRadius: 10, color: "#fff", padding: "12px 12px", fontSize: 16, outline: "none" };
+const page = { minHeight: "100vh", background: C.bg, color: C.text, fontFamily: "system-ui,-apple-system,sans-serif", padding: 14 };
+const card = { background: C.card, border: `1px solid ${C.border}`, borderRadius: 14, padding: 14, maxWidth: 480, margin: "0 auto 12px" };
+const lab = { fontSize: 11, fontWeight: 700, letterSpacing: 1, color: C.muted, marginBottom: 4, textTransform: "uppercase" };
+const inp = { width: "100%", boxSizing: "border-box", background: C.bg, border: `1.5px solid ${C.border}`, borderRadius: 10, color: C.text, padding: "12px 12px", fontSize: 16, outline: "none" };
 
 export default function DieselQuick() {
   const [boot, setBoot] = useState({ state: "loading", error: "" });
@@ -76,8 +81,8 @@ export default function DieselQuick() {
             supabase.from("mye_diesel_requests").select("id,indent_no,truck_no,pump_id,status,loan_added,date,pin,amount,diesel_amount,cash_amount").eq("truck_no", q).limit(200),
           ]);
           setVeh(v && v[0] || null);
-          const b = confirmedBlock((rq || []).map(mapRequestRow), q);
-          setBlockMsg(b ? `Blocked: confirmed Indent #${b.indentNo} exists for ${q}. ${b.message}` : "");
+          const b = createBlock((rq || []).map(mapRequestRow), q);
+          setBlockMsg(b ? `Blocked: ${b.kind} Indent #${b.indentNo} exists for ${q}. ${b.message}` : "");
         }
       } catch (_) { /* suggestions are optional */ }
     }, 300);
@@ -103,10 +108,8 @@ export default function DieselQuick() {
       ]);
       if (rq.error || hi.error) { const m = "Could not check existing requests: " + (rq.error || hi.error).message + ". Nothing was saved — check the network and tap again."; dg.failed(m); alert(m); return; }
       const mine = (rq.data || []).map(mapRequestRow);
-      const blk = confirmedBlock(mine, tn);
-      if (blk) { stop(`Blocked: confirmed Indent #${blk.indentNo} exists for ${tn}\n\n${blk.message}`); return; }
-      const same = sameFormAlready(mine, { truckNo: tn, pumpId, date: today(), dieselAmount: dieselComp, cashAmount: cashComp });
-      if (same && !window.confirm(`An open request with the same vehicle, pump and amounts already exists (Indent #${same.indentNo}).\n\nCreate another one anyway?`)) { dg.blocked(`Same request already exists (Indent #${same.indentNo}); user chose not to create another`); return; }
+      const blk = createBlock(mine, tn);   // one vehicle, one request at a time: confirmed or open blocks a new one
+      if (blk) { stop(`Blocked: ${blk.kind} Indent #${blk.indentNo} exists for ${tn}\n\n${blk.message}`); return; }
       const pin = pickPin(mine, tn);
       const sig = [tn, dieselComp, cashComp, pumpId].join("|");
       if (!form.current.id || form.current.sig !== sig) form.current = { id: uid(), sig };
@@ -128,7 +131,7 @@ export default function DieselQuick() {
           }
         } catch (_) { /* the request itself is saved; the vehicle can be added later */ }
       }
-      setDone({ indentNo: req.indentNo, pin: req.pin, truckNo: req.truckNo, amount: req.amount });
+      setDone(req);
       setTruck(""); setDiesel(""); setCash(""); setPumpId(""); setVeh(null);
     } catch (e) {
       dg.failed("Error in the app: " + (e?.message || e));
@@ -136,10 +139,10 @@ export default function DieselQuick() {
     } finally { clearTimeout(slowT); inFlight.current = false; setBusy(false); setSlow(false); }
   };
 
-  if (!user) return <div style={page}><div style={card}><b>Please sign in first.</b><div style={{ marginTop: 8, color: "#9fb3c8", fontSize: 14 }}>Open the main app once on this phone and log in. Then come back here.</div><a href="/" style={{ color: "#7dd3fc", display: "inline-block", marginTop: 12 }}>Open main app →</a></div></div>;
-  if (!canRequestDiesel(user)) return <div style={page}><div style={card}><b>Not allowed.</b><div style={{ marginTop: 8, color: "#9fb3c8", fontSize: 14 }}>Your login cannot create diesel requests.</div></div></div>;
+  if (!user) return <div style={page}><div style={card}><b>Please sign in first.</b><div style={{ marginTop: 8, color: C.muted, fontSize: 14 }}>Open the main app once on this phone and log in. Then come back here.</div><a href="/" style={{ color: C.blue, display: "inline-block", marginTop: 12 }}>Open main app →</a></div></div>;
+  if (!canRequestDiesel(user)) return <div style={page}><div style={card}><b>Not allowed.</b><div style={{ marginTop: 8, color: C.muted, fontSize: 14 }}>Your login cannot create diesel requests.</div></div></div>;
   if (boot.state === "loading") return <div style={page}><div style={card}>Loading…</div></div>;
-  if (boot.state === "error") return <div style={page}><div style={card}><b style={{ color: "#fca5a5" }}>Could not start</b><div style={{ margin: "8px 0", fontSize: 14 }}>{boot.error}</div><button onClick={start} style={{ ...inp, background: "#2563eb", border: "none", fontWeight: 700 }}>Try again</button></div></div>;
+  if (boot.state === "error") return <div style={page}><div style={card}><b style={{ color: C.red }}>Could not start</b><div style={{ margin: "8px 0", fontSize: 14 }}>{boot.error}</div><button onClick={start} style={{ ...inp, background: C.blue, color: "#fff", border: "none", fontWeight: 700 }}>Try again</button></div></div>;
 
   const w = deductionWarning(veh);
   const total = (+diesel || 0) + (+cash || 0);
@@ -147,28 +150,27 @@ export default function DieselQuick() {
     <div style={page}>
       <div style={{ ...card, background: "transparent", padding: "0 2px" }}>
         <div style={{ fontSize: 20, fontWeight: 800 }}>⛽ Diesel Request</div>
-        <div style={{ fontSize: 12, color: "#9fb3c8" }}>{RC.companyName || ""} · {user.username} · <a href="/" style={{ color: "#7dd3fc" }}>main app</a></div>
+        <div style={{ fontSize: 12, color: C.muted }}>{RC.companyName || ""} · {user.username} · <a href="/" style={{ color: C.blue }}>main app</a></div>
       </div>
       {done && (
-        <div style={{ ...card, border: "2px solid #22c55e", textAlign: "center" }}>
-          <div style={{ color: "#86efac", fontWeight: 800 }}>✅ Request created</div>
-          <div style={{ fontSize: 13, color: "#9fb3c8", marginTop: 6 }}>Indent</div><div style={{ fontSize: 34, fontWeight: 900 }}>#{done.indentNo}</div>
-          <div style={{ fontSize: 13, color: "#9fb3c8" }}>PIN for the driver</div><div style={{ fontSize: 44, fontWeight: 900, letterSpacing: 6, color: "#fde047" }}>{done.pin}</div>
-          <div style={{ fontSize: 13, color: "#9fb3c8" }}>{done.truckNo} · {inr(done.amount)}</div>
-          <button onClick={() => setDone(null)} style={{ ...inp, marginTop: 12, background: "#16a34a", border: "none", fontWeight: 800 }}>New request</button>
+        <div style={{ maxWidth: 480, margin: "0 auto 12px", display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ color: C.green, fontWeight: 800, textAlign: "center" }}>✅ Request created</div>
+          <DieselPinReveal r={done} C={C} fmt={fmt} />
+          <DieselReqCard r={done} pump={pumps.find((p) => p.id === done.pumpId)} C={C} fmt={fmt} receiptLabel={receiptLabel} hasBill={hasBill} pumpOwedAmount={pumpOwedAmount} showPin />
+          <button onClick={() => setDone(null)} style={{ ...inp, background: C.teal, color: "#fff", border: "none", fontWeight: 800 }}>New request</button>
         </div>
       )}
       {!done && (
         <div style={card}>
           <div style={lab}>Truck number</div>
           <input value={truck} onChange={(e) => setTruck(e.target.value.toUpperCase())} placeholder="e.g. KA32B1234" autoCapitalize="characters" autoComplete="off" style={inp} />
-          {sugg.length > 0 && <div style={{ marginTop: 6, display: "flex", flexWrap: "wrap", gap: 6 }}>{sugg.map((s) => <button key={s.truck_no} onClick={() => setTruck(s.truck_no)} style={{ background: "#1e3a56", color: "#fff", border: "1px solid #2c4560", borderRadius: 16, padding: "6px 10px", fontSize: 13 }}>{s.truck_no}{s.owner_name ? " · " + s.owner_name : ""}</button>)}</div>}
-          {blockMsg && <div style={{ marginTop: 8, background: "#7f1d1d", borderRadius: 8, padding: 10, fontSize: 13 }}>{blockMsg}</div>}
+          {sugg.length > 0 && <div style={{ marginTop: 6, display: "flex", flexWrap: "wrap", gap: 6 }}>{sugg.map((s) => <button key={s.truck_no} onClick={() => setTruck(s.truck_no)} style={{ background: C.card2, color: C.text, border: `1px solid ${C.border}`, borderRadius: 16, padding: "6px 10px", fontSize: 13 }}>{s.truck_no}{s.owner_name ? " · " + s.owner_name : ""}</button>)}</div>}
+          {blockMsg && <div style={{ marginTop: 8, background: C.red + "14", border: `1px solid ${C.red}`, color: C.red, borderRadius: 8, padding: 10, fontSize: 13, fontWeight: 700 }}>{blockMsg}</div>}
           <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
             <div style={{ flex: 1 }}><div style={lab}>⛽ Diesel ₹ *</div><input type="number" inputMode="numeric" value={diesel} onChange={(e) => setDiesel(e.target.value)} placeholder="Required" style={inp} /></div>
             <div style={{ flex: 1 }}><div style={lab}>💵 Cash ₹ *</div><input type="number" inputMode="numeric" value={cash} onChange={(e) => setCash(e.target.value)} placeholder="0 if none" style={inp} /></div>
           </div>
-          {total > 0 && <div style={{ marginTop: 8, color: "#5eead4", fontWeight: 700 }}>Total: {inr(total)}</div>}
+          {total > 0 && <div style={{ marginTop: 8, color: C.teal, fontWeight: 700 }}>Total: {inr(total)}</div>}
           {w && (
             <div style={{ marginTop: 10, background: "#fef3c7", color: "#78350f", borderRadius: 10, padding: 10, fontSize: 13 }}>
               <b>⚠ Vehicle has outstanding deductions</b>
@@ -181,10 +183,10 @@ export default function DieselQuick() {
             <option value="">— Select pump (required) —</option>
             {pumps.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
-          <button onClick={submit} disabled={busy || !!blockMsg} style={{ ...inp, marginTop: 16, background: busy || blockMsg ? "#475569" : "#f97316", border: "none", fontWeight: 800, fontSize: 17 }}>
+          <button onClick={submit} disabled={busy || !!blockMsg} style={{ ...inp, marginTop: 16, background: busy || blockMsg ? C.muted : C.orange, color: "#fff", border: "none", fontWeight: 800, fontSize: 17 }}>
             {busy ? "Saving…" : "Generate request"}
           </button>
-          {slow && <div style={{ marginTop: 8, fontSize: 13, color: "#fde047" }}>Slow network — still saving. Please wait; do not close this page. Tapping again will not create a second request.</div>}
+          {slow && <div style={{ marginTop: 8, fontSize: 13, color: C.orange }}>Slow network — still saving. Please wait; do not close this page. Tapping again will not create a second request.</div>}
         </div>
       )}
     </div>
