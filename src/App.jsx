@@ -18991,11 +18991,12 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
           id:uid(), indentNo,
           truckNo:row.vehicleNo, pumpId:stmtPumpId,
           amount:amt, dieselAmount:amt, cashAmount:0,
-          date: row.dateStr || today(), pin, status:"open",
+          date: row.dateStr || today(), pin, status:"confirmed",   // the pump's statement says it was issued: one insert, already confirmed
+          confirmedAmount:amt, confirmedBy:user.username, confirmedAt:nowTs(), confirmedReason:"Reconciled from pump statement upload",
           requestedBy: user.username, createdBy:user.username, createdAt:nowTs(),
         });
         const result2 = await DB.createDieselRequestSafe(buildRecord, nextNo);
-        if(!result2.success) { console.error("createDieselRequestSafe stmt:", result2.error); continue; }
+        if(!result2.success) { console.error("createDieselRequestSafe stmt:", result2.error); alert(`⚠ Statement row NOT created: ${row.vehicleNo} ₹${amt}\n\n${result2.error}\n\nThis diesel is on the pump statement but not in the app. Fix the cause and upload the statement again.`); continue; }
         nextNo = result2.record.indentNo + 1;
         const confirmedReq = {...result2.record,
           status:"confirmed", confirmedAmount:amt,
