@@ -29,13 +29,15 @@ begin
     -- same table: only pump payments and expenses refuse a repeat
     continue when src.tbl = tg_table_name and tg_table_name not in ('mye_pump_payments','mye_expenses');
     execute format(
-      'select %L || coalesce('' — '' || nullif(left(to_jsonb(t)::text, 160), ''''), '''') from public.%I t
+      'select concat_ws('', '', nullif(%L || '' '' || coalesce(j->>''lr_no'',''''),%L || '' ''), j->>''truck_no'', j->>''label'', j->>''driver_name'',
+          case when j->>''amount'' is not null then ''Rs '' || (j->>''amount'') end, coalesce(j->>''date'', left(j->>''paid_at'',10)))
+         from (select to_jsonb(t) j from public.%I t
         where upper(regexp_replace(coalesce(t.%I,''''), ''\s'', '''', ''g'')) = $1
-          and ($2 <> %L or t.id::text <> $3) limit 1',
-      src.label, src.tbl, src.c, tg_table_name)
+          and ($2 <> %L or t.id::text <> $3) limit 1) z',
+      'LR', 'LR ', src.tbl, src.c, tg_table_name)
       into hit using k, tg_table_name, new.id::text;
     if hit is not null then
-      raise exception 'Duplicate UTR %: already used in % (%)', k, src.label, hit using errcode = '23505';
+      raise exception 'Duplicate UTR %: already used in % - %', k, src.label, hit using errcode = '23505';
     end if;
   end loop;
   return new;
@@ -48,3 +50,4 @@ do $$ declare t text; begin
     execute format('create trigger mye_utr_cross_guard before insert or update on public.%I for each row execute function public.mye_utr_cross_guard()', t);
   end loop;
 end $$;
+-- Applied to M Yantra and Kori on 2026-12-16 (migrations utr_cross_guard + utr_cross_guard_readable_message).
