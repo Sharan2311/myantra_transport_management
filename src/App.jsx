@@ -20,6 +20,7 @@ let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
 import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr, similarPayment } from "./utr_check.js";
+import { utrUsedMessage } from "./utr_anywhere.js";
 import { includeInByEmployee, employeeStatement, statementHtml } from "./byemp_logic.js";
 import { employeeLoanBook, emptyBook, groupByOwner, loanReportHtml } from "./emp_loans_logic.js";
 import { draftStatus, searchAdvices } from "./advice_mail.js";
@@ -832,6 +833,13 @@ function useDB(fetcher, initial = [], delay = 0, enabled = true) {
 
   return [data, set, ready, load, error];
 }
+
+// A payment reference already used on ANOTHER screen (pump, expense, gypsum, wallet, husk; the driver-payment check
+// stays where it is). -> { msg } with the "used in ..." text, or { failed } when the database could not be asked.
+const utrElsewhere = async (utr, skipTables = []) => {
+  try { const uses = await DB.findUtrUses(utr, { skipTables }); return { msg: utrUsedMessage(utr, uses), failed: false }; }
+  catch (e) { return { msg: "", failed: true, err: e }; }
+};
 
 // ─── CALC NET ────────────────────────────────────────────────────────────────
 // Supports single-rate trips AND multi-DI trips (diLines array)
@@ -19159,16 +19167,26 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
     w.document.close();
   };
 
+  const payLock = useRef(false);
   const recordPumpPayment = async () => {
+    if (payLock.current) return;
     if (!payPumpId) { alert("Select a pump before recording this payment — every payment must be linked to one."); return; }
     if (!payAmt || +payAmt <= 0 || !payUtr.trim()) return;
     const pump = pumps.find(p => p.id === payPumpId);
     const payment = { id:uid(), pumpId:payPumpId, amount:+payAmt, utr:payUtr.trim(),
       date:payDate||today(), paidTo:payPaidTo.trim(), note:payNote.trim(), createdBy:user.username, createdAt:nowTs() };
-    setPumpPayments(prev => [payment, ...(prev||[])]);
-    await DB.savePumpPayment(payment);
-    log("PUMP PAYMENT", `${pump?.name} ₹${fmt(+payAmt)} UTR: ${payUtr} · ${payment.date}`);
-    setPayPumpId(null); setPayAmt(""); setPayUtr(""); setPayPaidTo(""); setPayNote(""); setPayDate(today());
+    payLock.current = true;
+    try {
+      // One bank reference is used once, in the whole app — say where it was used.
+      const chk = await utrElsewhere(payment.utr);
+      if (chk.failed) { log("UTR CHECK FAILED", payment.utr); alert(`🚫 Could not check UTR ${payment.utr}\n\nThe database could not be reached to make sure this reference was not already used. Check your connection and try again. Nothing was saved.`); return; }
+      if (chk.msg) { alert("🚫 Duplicate UTR\n\n" + chk.msg + "\n\nNothing was saved."); return; }
+      try { await DB.savePumpPayment(payment); }
+      catch (e) { alert("🚫 The payment was NOT saved.\n" + (e?.message || e) + "\n\nNothing was recorded. Try again."); return; }
+      setPumpPayments(prev => [payment, ...(prev||[])]);
+      log("PUMP PAYMENT", `${pump?.name} ₹${fmt(+payAmt)} UTR: ${payUtr} · ${payment.date}`);
+      setPayPumpId(null); setPayAmt(""); setPayUtr(""); setPayPaidTo(""); setPayNote(""); setPayDate(today());
+    } finally { payLock.current = false; }
   };
 
   const deletePumpPayment = async (id) => {
@@ -31106,6 +31124,9 @@ This will auto-recover in the next trip.`);
           else alert(`🚫 Duplicate UTR\n\nUTR ${raw} was already recorded on ${chk.dup.date||"—"} for LR ${chk.dup.lrNo||"—"}.\nThis payment is already in the system — nothing was saved.`);
           return null;
         }
+        const oth = await utrElsewhere(raw, ["mye_driver_payments"]);
+        if(oth.failed) { log("UTR CHECK FAILED", raw); alert(`🚫 Could not check UTR ${raw}\n\nThe database could not be reached to make sure this reference was not already used. Check your connection and try again. Nothing was saved.`); return null; }
+        if(oth.msg) { alert("🚫 Duplicate UTR\n\n"+oth.msg+"\n\nNothing was saved."); return null; }
       }
     }
     savingPayRef.current = true; setSavingPay(true);
@@ -31204,6 +31225,11 @@ This will auto-recover in the next trip.`);
       else if(chk.reason==="lookup") alert(`🚫 Could not check UTR ${utrToCheck}\n\nThe database could not be reached to make sure this reference was not already used. Check your connection and try again. Nothing was saved.`);
       else alert(`🚫 Duplicate UTR\n\nUTR ${utrToCheck} was already recorded on ${chk.dup.date||"—"} for LR ${chk.dup.lrNo||"—"}.\nNothing was saved.`);
       return;
+    }
+    if(utrToCheck) {
+      const oth = await utrElsewhere(utrToCheck, ["mye_driver_payments"]);
+      if(oth.failed) { log("UTR CHECK FAILED", utrToCheck); alert(`🚫 Could not check UTR ${utrToCheck}\n\nThe database could not be reached to make sure this reference was not already used. Check your connection and try again. Nothing was saved.`); return; }
+      if(oth.msg) { alert("🚫 Duplicate UTR\n\n"+oth.msg+"\n\nNothing was saved."); return; }
     }
     const edited = {}; // tripId -> trip after deductions removed
     for(const sk of skips) {
@@ -31372,6 +31398,9 @@ This will auto-recover in the next trip.`);
           alert(`🚫 Already Recorded\n\nUTR ${scannedUtr} was already saved on ${dupPay.date||"—"} for LR ${dupPay.lrNo||"—"} (${dupPay.truckNo||"—"}).\n\nThis payment is already in the system. Do not save again.`);
           return; // don't open the sheet at all
         }
+        // The same reference on another screen (pump, expense, gypsum, wallet, husk) is refused too, with where.
+        const oth = await utrElsewhere(scannedUtr, ["mye_driver_payments"]);
+        if(oth.msg) { alert("🚫 Already Recorded\n\n"+oth.msg); return; }
         // The reader can drop or change a digit, so the scanned reference may not match exactly. Look for a
         // reference one character away, or the same total to the same payee the same day. Recent payments only.
         const sim = similarPayment(driverPays, {utr:scannedUtr, amount:data.amount, paidTo:data.paidTo, date:data.paymentDate});

@@ -2,6 +2,7 @@
 import { supabase } from './supabase.js'
 import { mergeVehicleForSave } from './vehicle_merge.js'
 import { normalizeUtr, utrLikePattern } from './utr_check.js'
+import { UTR_SOURCES, describeUses, keepExact } from './utr_anywhere.js'
 
 const tripFromDB = r => ({
   id: r.id, type: r.type, lrNo: r.lr_no, diNo: r.di_no, truckNo: r.truck_no,
@@ -681,6 +682,19 @@ export const DB = {
     const { data, error } = await supabase.from('mye_driver_payments').select('*').ilike('utr', pat).limit(200)
     if (error) throw error
     return (data || []).map(driverPayFromDB).filter(p => normalizeUtr(p.utr) === normalizeUtr(utr))
+  },
+
+  // Everywhere this payment reference is already used (driver, pump, expense, gypsum, wallet, husk), straight from the
+  // database. Throws if any lookup fails: the caller must then NOT save. skipTables = tables the caller checks itself.
+  findUtrUses: async (utr, { skipTables = [], ignoreIds = [] } = {}) => {
+    const pat = utrLikePattern(utr); if (!pat) return []
+    const ign = new Set(ignoreIds)
+    const found = await Promise.all(UTR_SOURCES.filter(s => !skipTables.includes(s.table)).map(async s => {
+      const { data, error } = await supabase.from(s.table).select('*').ilike(s.col, pat).limit(50)
+      if (error) throw error
+      return keepExact(utr, s, data, ign).map(row => ({ source: s, row }))
+    }))
+    return describeUses(found.flat())
   },
 
   getExpenses:     () => fetchRecent('mye_expenses', expenseFromDB, 'date'),
