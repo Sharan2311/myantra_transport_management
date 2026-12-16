@@ -24,6 +24,8 @@ import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KE
 import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr, similarPayment } from "./utr_check.js";
 import { utrUsedMessage } from "./utr_anywhere.js";
 import { coverNegativeNet, mergeCover, coverText } from "./negative_net.js";
+import { tripBalancePlain } from "./trip_balance.js";
+import { coverCandidates, allocateCover, suggestSelection, coverPayRows, needAfterEmployee, xdExcess, addEmployeeCover } from "./employee_cover.js";
 import { includeInByEmployee, employeeStatement, statementHtml } from "./byemp_logic.js";
 import { employeeLoanBook, emptyBook, groupByOwner, loanReportHtml } from "./emp_loans_logic.js";
 import { draftStatus, searchAdvices } from "./advice_mail.js";
@@ -880,12 +882,103 @@ const negativeNetNeedsApproval = (tripObj, vehicle, dieselAmt, user) =>
 // nothing changed. What was taken is kept on the trip (trip.negCover) so it stays visible. Rules + tests: negative_net.js.
 const coverNegativeTrip = (tripObj, vehicle, dieselAmt, user) => {
   const net = calcNet(tripObj, vehicle, dieselAmt).net;
-  if(!(net < 0)) return { trip: tripObj, text: "" };
+  if(!(net < 0)) return { trip: tripObj, text: "", short: 0 };
   const r = coverNegativeNet({ net, tafal: tripObj.tafal, pouch: tripObj.pouchBalance, pouchReleased: !!tripObj.pouchReleased });
-  if(!r.tafalCut && !r.pouchCut) return { trip: tripObj, text: "" };
+  if(!r.tafalCut && !r.pouchCut) return { trip: tripObj, text: "", short: r.short };
   const negCover = mergeCover(tripObj.negCover, r, { by: user?.username || "", at: nowTs() });
-  return { trip: { ...tripObj, tafal: r.tafal, pouchBalance: r.pouch, negCover }, text: coverText(r) };
+  return { trip: { ...tripObj, tafal: r.tafal, pouchBalance: r.pouch, negCover }, text: coverText(negCover), short: r.short };
 };
+
+// Owner only: still negative after tafal and pouch -> ask whether to take the rest from the assigned employee's other
+// trips (By Employee balances) or add it to the wallet as before. Never asks twice for the same shortfall (see
+// needAfterEmployee). Everyone else, and "wallet", leave the trip as it is: the excess-diesel debit follows as today.
+const coverNegativeTripFull = async (tripObj, vehicle, dieselAmt, user) => {
+  const res = coverNegativeTrip(tripObj, vehicle, dieselAmt, user);
+  const need = needAfterEmployee(res.short, res.trip.negCover);
+  if(user?.role !== "owner" || !(need > 0) || !res.trip.assignedEmpId) return res;
+  const ans = await askNegativeCover({ trip: res.trip, need });
+  if(ans?.choice !== "employee" || !ans.from?.length) return res;
+  const negCover = addEmployeeCover(res.trip.negCover, ans.from, { by: user.username, at: nowTs(), short: res.short });
+  return { trip: { ...res.trip, negCover }, text: coverText(negCover), short: res.short };
+};
+
+
+// ── Negative trip: owner chooses where the rest comes from ───────────────────────────────────────────────────────────
+// askNegativeCover() opens the dialog (NegCoverHost, mounted once in App) and resolves with
+//   { choice:"wallet" }                      — leave it to the excess-diesel wallet debit, as before
+//   { choice:"employee", from:[{lrNo,amount}] } — payment rows were already SAVED on those trips (no UTR, with a note)
+let _negCoverOpen = null;
+const askNegativeCover = (req) => new Promise((resolve) => {
+  if(!_negCoverOpen) { resolve({ choice:"wallet" }); return; }
+  _negCoverOpen(req, resolve);
+});
+
+function NegCoverHost({trips, driverPays, employees, user, addSavedDriverPays, log}) {
+  const [ask, setAsk] = useState(null);      // { req, resolve }
+  const [sel, setSel] = useState([]);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { _negCoverOpen = (req, resolve) => {
+    const cands = coverCandidates(trips, driverPays, req.trip.assignedEmpId, req.trip.id);
+    setSel(suggestSelection(cands, req.need)); setAsk({ req, resolve }); };
+    return () => { _negCoverOpen = null; };
+  });
+  if(!ask) return null;
+  const { req, resolve } = ask;
+  const empId = req.trip.assignedEmpId;
+  const empName = (employees||[]).find(e=>e.id===empId)?.name || "the assigned employee";
+  const cands = coverCandidates(trips, driverPays, empId, req.trip.id);
+  const plan = allocateCover(cands, sel, req.need);
+  const avail = Math.round(cands.reduce((x,c)=>x+c.balance,0)*100)/100;
+  const done = (r) => { setAsk(null); resolve(r); };
+  const useEmployee = async () => {
+    if(busy || plan.left > 0) return;
+    setBusy(true);
+    const rows = coverPayRows(plan.allocs, { negLrNo:req.trip.lrNo, empName, by:user.username, today:today(), now:nowTs(), newId:uid });
+    const saved = [];
+    try {
+      for(const row of rows) { await DB.saveDriverPay(row); saved.push(row); }
+    } catch(e) {
+      for(const row of saved) { try { await DB.deleteDriverPay(row.id); } catch(e2) { console.error("cover rollback:", e2); } }
+      setBusy(false);
+      alert(`⚠ Could NOT take the amount from ${empName}'s other trips.\n\n${e?.message||e}\n\nNothing was recorded on those trips. The excess will be added to the employee wallet instead.`);
+      done({ choice:"wallet" }); return;
+    }
+    addSavedDriverPays(saved);
+    log("NEGATIVE NET COVERED FROM TRIPS", `LR:${req.trip.lrNo||"—"} ₹${plan.total} from ${plan.allocs.map(a=>`${a.lrNo} ₹${a.amount}`).join(", ")}`);
+    setBusy(false);
+    done({ choice:"employee", from: plan.allocs.map(a=>({ id:a.id, lrNo:a.lrNo, amount:a.amount })) });
+  };
+  const inr = (x) => "₹" + (Math.round(x*100)/100).toLocaleString("en-IN");
+  return (
+    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.55)",zIndex:100000,display:"flex",alignItems:"center",justifyContent:"center",padding:12}}>
+      <div style={{background:"#fff",color:"#111",borderRadius:12,maxWidth:520,width:"100%",maxHeight:"90vh",overflow:"auto",padding:16,boxShadow:"0 10px 40px rgba(0,0,0,.4)"}}>
+        <div style={{fontWeight:800,fontSize:16}}>⚖ LR {req.trip.lrNo||"—"} is still {inr(req.need)} short</div>
+        <div style={{fontSize:12,color:"#555",margin:"4px 0 10px"}}>Tafal and pouch were used first. Choose where the rest comes from.</div>
+        <div style={{fontWeight:700,fontSize:13,margin:"6px 0"}}>Option 1 — use {empName}'s other trips <span style={{fontWeight:400,color:"#555"}}>(available {inr(avail)})</span></div>
+        {cands.length===0 && <div style={{fontSize:12,color:"#b91c1c"}}>No other trip of {empName} has a balance.</div>}
+        {cands.map(c => { const a = plan.allocs.find(x=>x.id===c.id); const on = sel.includes(c.id); return (
+          <label key={c.id} style={{display:"flex",gap:8,alignItems:"center",padding:"5px 6px",border:"1px solid #e5e7eb",borderRadius:6,marginBottom:4,fontSize:12,background:on?"#f0fdf4":"#fff"}}>
+            <input type="checkbox" checked={on} onChange={()=>setSel(p=>on?p.filter(x=>x!==c.id):[...p,c.id])}/>
+            <span style={{flex:1}}>{c.lrNo||"—"} · {c.truckNo} · {c.date}</span>
+            <span>balance {inr(c.balance)}</span>
+            <b style={{minWidth:90,textAlign:"right",color:"#166534"}}>{a ? "use "+inr(a.amount)+(a.part?" (part)":"") : ""}</b>
+          </label>); })}
+        <div style={{fontSize:12,margin:"6px 0 8px",color:plan.left>0?"#b91c1c":"#166534",fontWeight:700}}>
+          {plan.left>0 ? `Selected trips cover ${inr(plan.total)} — ${inr(plan.left)} more needed` : `Selected trips cover the full ${inr(req.need)}`}
+        </div>
+        <button disabled={busy||plan.left>0} onClick={useEmployee}
+          style={{width:"100%",padding:"10px",borderRadius:8,border:"none",background:plan.left>0?"#9ca3af":"#16a34a",color:"#fff",fontWeight:800,fontSize:14,cursor:plan.left>0?"not-allowed":"pointer"}}>
+          {busy ? "Saving…" : `Use ${inr(req.need)} from ${empName}'s other trips`}
+        </button>
+        <div style={{fontWeight:700,fontSize:13,margin:"14px 0 6px"}}>Option 2 — add to the employee wallet <span style={{fontWeight:400,color:"#555"}}>(as now)</span></div>
+        <button disabled={busy} onClick={()=>done({choice:"wallet"})}
+          style={{width:"100%",padding:"10px",borderRadius:8,border:"1.5px solid #dc2626",background:"#fff",color:"#dc2626",fontWeight:800,fontSize:14,cursor:"pointer"}}>
+          Add {inr(req.need)} to {empName}'s wallet
+        </button>
+      </div>
+    </div>
+  );
+}
 
 const mkTrip = (o) => ({
   id:uid(), type:"outbound", lrNo:"", diNo:"", truckNo:"", grNo:"",
@@ -2881,11 +2974,12 @@ function AppMain() {
     const {updReq, updTrip: t0} = _ap;
     let xd = _ap.xd;
     let updTrip = t0;
-    {const _cv = coverNegativeTrip(updTrip, (vehicles||[]).find(v=>v.truckNo===updTrip.truckNo), updTrip.dieselEstimate, user);
+    {const _cv = await coverNegativeTripFull(updTrip, (vehicles||[]).find(v=>v.truckNo===updTrip.truckNo), updTrip.dieselEstimate, user);
     if(_cv.text) {
       updTrip = _cv.trip; log("NEGATIVE NET COVERED", `LR:${updTrip.lrNo||"—"} ${updTrip.truckNo} — ${_cv.text}`);
       // the wallet debit is only for what tafal and pouch could not cover
       xd = attachPatch(r, {...tr, tafal:updTrip.tafal}, {by: user?.username || "system", createdAt: nowTs(), today: today()}).xd;
+      if(xd && updTrip.negCover?.employeeCovered) { const left = xdExcess(-xd.amount, updTrip.negCover); xd = left > 0 ? {...xd, amount:left} : null; }
     }}
     if(negativeNetNeedsApproval(updTrip, (vehicles||[]).find(v=>v.truckNo===updTrip.truckNo), updTrip.dieselEstimate, user))
       updTrip = {...updTrip, pendingApproval:true, pendingApprovalBy:user.username, pendingApprovalAt:nowTs()};
@@ -3058,6 +3152,7 @@ function AppMain() {
         </div>
       </div>
 
+      <NegCoverHost trips={trips} driverPays={driverPays} employees={employees} user={user} addSavedDriverPays={addSavedDriverPays} log={log}/>
       {/* SAVE ERROR BANNER */}
       {saveErr && (
         <div style={{background:C.red+"11",borderBottom:`1px solid ${C.red}33`,padding:"8px 16px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
@@ -5007,7 +5102,7 @@ Rules:
         };
         // Negative-net check — non-owner saves flag for approval rather than
         // being blocked outright; the trip still saves with these values.
-        {const _cv = coverNegativeTrip(trip, (vehicles||[]).find(v=>v.truckNo===trip.truckNo), trip.dieselEstimate, user);
+        {const _cv = await coverNegativeTripFull(trip, (vehicles||[]).find(v=>v.truckNo===trip.truckNo), trip.dieselEstimate, user);
         if(_cv.text) { Object.assign(trip, _cv.trip); log("NEGATIVE NET COVERED", `LR:${trip.lrNo||"—"} ${trip.truckNo} — ${_cv.text}`); }}
         if(negativeNetNeedsApproval(trip, (vehicles||[]).find(v=>v.truckNo===trip.truckNo), trip.dieselEstimate, user)) {
           trip.pendingApproval = true;
@@ -5205,8 +5300,8 @@ Rules:
           const _gross = (+trip.qty||0)*(+trip.givenRate||0);
           const _net = _gross - (+trip.tafal||0) - (+trip.advance||0) - (+trip.dieselEstimate||0)
                      - (+g.shortageRecovery||0) - (+g.loanRecovery||0);
-          if(_net < 0) {
-            const excess = Math.abs(_net);
+          if(xdExcess(_net, trip.negCover) > 0) {
+            const excess = xdExcess(_net, trip.negCover);
             const wxnXD={id:"XD-"+trip.id, empId:_empId, amount:excess,
               date:trip.date||today(), note:`Excess diesel — LR ${lrNo} · ${truckNo}`,
               type:"excess_diesel", ref:lrNo,
@@ -5296,7 +5391,7 @@ Rules:
         };
         // Negative-net check — non-owner saves flag for approval rather than
         // being blocked outright; the trip still saves with these values.
-        {const _cv = coverNegativeTrip(trip, (vehicles||[]).find(v=>v.truckNo===trip.truckNo), trip.dieselEstimate, user);
+        {const _cv = await coverNegativeTripFull(trip, (vehicles||[]).find(v=>v.truckNo===trip.truckNo), trip.dieselEstimate, user);
         if(_cv.text) { Object.assign(trip, _cv.trip); log("NEGATIVE NET COVERED", `LR:${trip.lrNo||"—"} ${trip.truckNo} — ${_cv.text}`); }}
         if(negativeNetNeedsApproval(trip, (vehicles||[]).find(v=>v.truckNo===trip.truckNo), trip.dieselEstimate, user)) {
           trip.pendingApproval = true;
@@ -5432,8 +5527,8 @@ Rules:
           const _gross = (+trip.qty||0)*(+trip.givenRate||0);
           const _net = _gross - (+trip.tafal||0) - (+trip.advance||0) - (+trip.dieselEstimate||0)
                      - (+g.shortageRecovery||0) - (+g.loanRecovery||0);
-          if(_net < 0) {
-            const excess = Math.abs(_net);
+          if(xdExcess(_net, trip.negCover) > 0) {
+            const excess = xdExcess(_net, trip.negCover);
             const wxnXD={id:"XD-"+trip.id, empId:_empId, amount:excess,
               date:trip.date||today(), note:`Excess diesel — LR ${lrNo} · ${truckNo}`,
               type:"excess_diesel", ref:lrNo,
@@ -9171,7 +9266,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
       assignedEmpId: f.assignedEmpId||"",
       createdBy:user.username, createdAt:nowTs(),
     });
-    {const _cv = coverNegativeTrip(t, (vehicles||[]).find(v=>v.truckNo===t.truckNo), t.dieselEstimate, user);
+    {const _cv = await coverNegativeTripFull(t, (vehicles||[]).find(v=>v.truckNo===t.truckNo), t.dieselEstimate, user);
     if(_cv.text) { Object.assign(t, _cv.trip); log("NEGATIVE NET COVERED", `LR:${t.lrNo||"—"} ${t.truckNo} — ${_cv.text}`); }}
     if(negativeNetNeedsApproval(t, (vehicles||[]).find(v=>v.truckNo===t.truckNo), t.dieselEstimate, user)) {
       t.pendingApproval = true;
@@ -9215,8 +9310,8 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
       const _gross = (+t.qty||0)*(+t.givenRate||0);
       const _net = _gross - (+t.tafal||0) - (+t.advance||0) - (+t.dieselEstimate||0)
                  - (+t.shortageRecovery||0) - (+t.loanRecovery||0);
-      if(_net < 0) {
-        const excess = Math.abs(_net);
+      if(xdExcess(_net, t.negCover) > 0) {
+        const excess = xdExcess(_net, t.negCover);
         const wxnXD={id:"XD-"+t.id, empId:_empId, amount:excess,
           date:t.date||today(), note:`Excess diesel — LR ${t.lrNo||"—"} · ${t.truckNo}`,
           type:"excess_diesel", ref:t.lrNo||"",
@@ -9295,7 +9390,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
     setF(blankForm()); setAddSheet(false); setWasScanned(false);
   };
 
-  const saveEditCore = (editSheet) => { // param shadows the state on purpose: the negative-net cover below rewrites it for the rest of the save
+  const saveEditCore = async (editSheet) => { // param shadows the state on purpose: the negative-net cover below rewrites it for the rest of the save
     // Freeze check — settled trips cannot be edited (except by owner)
     const origTrip = trips.find(t=>t.id===editSheet.id);
     if(origTrip?.driverSettled && user.role !== "owner") {
@@ -9387,7 +9482,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
     // that wasn't already pending — see the freeze check above) gets
     // flagged if the final net they're about to save is negative.
     // ── Negative net: cover from tafal, then pouch (every user). editSheet is this save's own copy (see saveEditCore).
-    {const _cv = coverNegativeTrip({...editSheet, qty:+editSheet.qty, givenRate:blendedGivenRate, diLines:savedLines, advance:+editSheet.advance, tafal:+editSheet.tafal,
+    {const _cv = await coverNegativeTripFull({...editSheet, qty:+editSheet.qty, givenRate:blendedGivenRate, diLines:savedLines, advance:+editSheet.advance, tafal:+editSheet.tafal,
         shortageRecovery:+editSheet.shortageRecovery||0, loanRecovery:+editSheet.loanRecovery||0, pouchBalance:+editSheet.pouchBalance||0, dieselEstimate:_liveDieselEst},
         (vehicles||[]).find(v=>v.truckNo===editSheet.truckNo), _liveDieselEst, user);
     if(_cv.text) {
@@ -9533,8 +9628,8 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
       const _gross = (+editSheet.qty||0)*(+editSheet.givenRate||0);
       const _net = _gross - (+editSheet.tafal||0) - (+editSheet.advance||0) - dieselAmt
                  - (+editSheet.shortageRecovery||0) - (+editSheet.loanRecovery||0);
-      if(_net < 0) {
-        const excess = Math.abs(_net);
+      if(xdExcess(_net, editSheet.negCover) > 0) {
+        const excess = xdExcess(_net, editSheet.negCover);
         const wxnXD={id:xdId, empId:_empId, amount:excess,
           date:editSheet.date||today(), note:`Excess diesel — LR ${editSheet.lrNo||"—"} · ${editSheet.truckNo}`,
           type:"excess_diesel", ref:editSheet.lrNo||"",
@@ -9605,7 +9700,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
     log("EDIT TRIP", `LR:${editSheet.lrNo} ${editSheet.truckNo}`);
     setEditSheet(null);
   };
-  const saveEdit = () => saveEditCore(editSheet);
+  const saveEdit = () => saveEditCore(editSheet).catch(e => { console.error("saveEdit:", e); alert("⚠ The trip edit was NOT saved.\n\n"+(e?.message||e)); });
 
   const deleteTrip = async (t) => {
     // ── 1. Cascade: remove any indents/alerts linked to this trip ──────────
@@ -10338,7 +10433,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
                       {t.pouchBalance>0 && <Badge label={"Pouch ₹"+t.pouchBalance} color={C.orange} />}
                       {t.negCover && coverText(t.negCover) && <span title={coverText(t.negCover)+(t.negCover.by?" · "+t.negCover.by:"")+(t.negCover.at?" · "+t.negCover.at:"")}
                         style={{background:"#fef3c7",color:"#92400e",border:"1px solid #fcd34d",borderRadius:6,padding:"1px 6px",fontSize:10,fontWeight:700}}>
-                        ⚖ Covered: {[t.negCover.tafalCut>0&&"tafal −₹"+t.negCover.tafalCut, t.negCover.pouchCut>0&&"pouch −₹"+t.negCover.pouchCut].filter(Boolean).join(", ")}</span>}
+                        ⚖ Covered: {[t.negCover.tafalCut>0&&"tafal −₹"+t.negCover.tafalCut, t.negCover.pouchCut>0&&"pouch −₹"+t.negCover.pouchCut, t.negCover.employeeCovered>0&&"other trips −₹"+t.negCover.employeeCovered].filter(Boolean).join(", ")}</span>}
                       {/* Warn if loan deduction not yet applied on this trip */}
                       {(()=>{
                         if(t.loanRecovery>0||t.driverSettled) return null;
@@ -11019,7 +11114,7 @@ function Trips({trips, setTrips, fyTrips, selectedClient, vehicles, setVehicles,
                             receiptFilePath:"", receiptUploadedAt:"",
                             createdBy:user.username, createdAt:nowTs(),
                           });
-                          {const _cv = coverNegativeTrip(t, (vehicles||[]).find(v=>v.truckNo===t.truckNo), t.dieselEstimate, user);
+                          {const _cv = await coverNegativeTripFull(t, (vehicles||[]).find(v=>v.truckNo===t.truckNo), t.dieselEstimate, user);
     if(_cv.text) { Object.assign(t, _cv.trip); log("NEGATIVE NET COVERED", `LR:${t.lrNo||"—"} ${t.truckNo} — ${_cv.text}`); }}
     if(negativeNetNeedsApproval(t, (vehicles||[]).find(v=>v.truckNo===t.truckNo), t.dieselEstimate, user)) {
                             t.pendingApproval = true;
@@ -30874,7 +30969,7 @@ function DriverPayments({trips, setTrips, fyTrips, driverPays, setDriverPays, ad
     const balance  = Math.max(0, netDue - paidSoFar);
     // Plain balance: what remains on the trip ignoring the party pouch altogether (pouch is not
     // held back, not counted separately). This is what By Employee adds up.
-    const balancePlain = Math.max(0, Math.max(0, gross - (deducts - pouchHold)) - paidSoFar);
+    const balancePlain = tripBalancePlain(t, paidSoFar);
     return {...t, gross, netDue, paidSoFar, balance, veh, pouchHold, balancePlain};
   });
 
