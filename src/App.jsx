@@ -9,7 +9,9 @@ import { startDiag, deviceInfo } from "./form_diag.js";
 import { stamp, addedLabel } from "./txn_stamp.js";
 import { receiptClashes, receiptLabel } from "./bill_identity.js";
 import { lastEmployeeForVehicle } from "./emp_history.js";
-import { confirmedBlock, sameFormAlready } from "./diesel_create_guard.js";
+import { createBlock } from "./diesel_create_guard.js";
+import { C, fmt } from "./theme.js";
+import { pumpOwedAmount } from "./diesel_owed.js";
 import { visiblePartyTrips } from "./party_trips.js";
 import { parsePumpSlipEntries } from "./pump_slip_parse.js";
 import { applyRequestToLoan, canAddToLoan, unattachedConfirmed, canCloseNoLoan, closeWithoutLoan } from "./diesel_loan.js";
@@ -44,7 +46,7 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from "react"
 import { DB } from "./db.js";
 import HuskMod from "./Husk.jsx";
 import VolumeReport from "./VolumeReport.jsx";
-import { DieselReqCard, DieselOwnerTools } from "./DieselReqCard.jsx";
+import { DieselReqCard, DieselOwnerTools, DieselPinReveal } from "./DieselReqCard.jsx";
 import { featureEnabled } from "./feature_gate.js";
 import { isFreshConfirmed, decideAttach, offerableTrips, attachPatch, detachPatch, netAfterDiesel } from "./diesel_autoattach.js";
 import { resolveTripChoice, TripChoiceHost } from "./trip_choice.jsx";
@@ -88,13 +90,6 @@ const _dbRetry = async (fn, maxAttempts = 3) => {
 // LOGO_SRC now comes from RC.logoSrc (loaded at runtime)
 
 // ─── THEME ────────────────────────────────────────────────────────────────────
-const C = {
-  bg:"#f0f6fc", card:"#ffffff", card2:"#e8f0fa", border:"#ccddf0",
-  accent:"#1565c0", green:"#1b6e3a", red:"#b91c1c", blue:"#1565c0",
-  purple:"#6d28d9", teal:"#0e7490", orange:"#c67c00",
-  text:"#0a1f3a", muted:"#4a7090", dim:"#dce8f4",
-};
-const fmt   = n => "₹"+Number(n||0).toLocaleString("en-IN",{maximumFractionDigits:2});
 const today = () => new Date().toISOString().split("T")[0];
 const nowTs = () => new Date().toLocaleString("en-IN",{dateStyle:"short",timeStyle:"short"});
 // nowTs() produces "d/m/yy, h:mm am/pm" (en-IN locale, day first) — free text,
@@ -18325,6 +18320,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
   const [drPumpId,       setDrPumpId]       = useState("");
   const [drPinDisplay,   setDrPinDisplay]   = useState(null);
   const [drLastIndentNo, setDrLastIndentNo] = useState(null);
+  const [drLastReq, setDrLastReq] = useState(null);
   const [editReqId,      setEditReqId]      = useState(null); // id of request being edited
   const [drSearch,       setDrSearch]       = useState(""); // search by truck/indent
   const [drStatusFilter, setDrStatusFilter] = useState("all"); // all | open | confirmed | attached | attached_unconfirmed
@@ -18557,16 +18553,6 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
   // confirmedAmount as "total owed" silently dropped every indent's cash
   // component. This was undercounting SLV Gurmitkal by ₹1,94,500 and
   // ₹5,14,084 across all pumps combined at the time this was found.
-  const pumpOwedAmount = r => {
-    const dieselPart = r.confirmedAmount != null ? r.confirmedAmount : (r.dieselAmount != null ? r.dieselAmount : null);
-    // Have a real diesel figure (confirmed or originally requested) -> add
-    // cash on top, since amount is NOT used here (would double-count).
-    if (dieselPart != null) return dieselPart + (r.cashAmount||0);
-    // Neither diesel figure exists at all -> amount is the only number we
-    // have, and it already includes any cash component, so use it as-is.
-    return r.amount || 0;
-  };
-
   // Per-pump balance: total confirmed - total paid
   const pumpBalances = pumps.map((p) => {
     // Only count requests explicitly assigned to this pump — no auto-fallback.
@@ -20204,11 +20190,9 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
           if (drCashAmt === "") { _stop("Cash amount is required — enter 0 if no cash is being given"); return; }
           if (!drPumpId)       { _stop("Select a Petrol Pump — it is mandatory for diesel requests"); return; }
           // A confirmed request (diesel already issued, no LR yet) blocks a new one for this vehicle.
-          const _blk = confirmedBlock(dieselRequests, drTruckNo);
-          if (_blk) { _stop(`Blocked: confirmed Indent #${_blk.indentNo} exists for ${drTruckNo.trim().toUpperCase()}`, `${_blk.message}\n\n(Existing confirmed request: Indent #${_blk.indentNo} · ${drTruckNo.trim().toUpperCase()})`); return; }
-          // Same form filled again (e.g. after a refresh): ask before making a second identical request.
-          const _same = sameFormAlready(dieselRequests, {truckNo:drTruckNo, pumpId:drPumpId, date:today(), dieselAmount:dieselComp, cashAmount:cashComp});
-          if (_same && !window.confirm(`An open request with the same vehicle, pump and amounts already exists (Indent #${_same.indentNo}).\n\nCreate another one anyway?`)) { _dg.blocked(`Same request already exists (Indent #${_same.indentNo}); user chose not to create another`); return; }
+          // One vehicle, one request at a time: a confirmed request, or an open one, blocks a new request.
+          const _blk = createBlock(dieselRequests, drTruckNo);
+          if (_blk) { _stop(_blk.kind==="confirmed" ? `Blocked: confirmed Indent #${_blk.indentNo} exists for ${drTruckNo.trim().toUpperCase()}` : `Blocked: open Indent #${_blk.indentNo} exists for ${drTruckNo.trim().toUpperCase()}`, `${_blk.message}\n\n(Existing ${_blk.kind} request: Indent #${_blk.indentNo} · ${drTruckNo.trim().toUpperCase()})`); return; }
           if (_drInFlight) { _dg.blocked("Second tap while the first save was still running"); return; }            // second click while the first is still saving
           _drInFlight = true; setDrBusy(true);
           try {
@@ -20252,7 +20236,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
             log("AUTO-CREATE VEHICLE",`${tn} (from diesel indent)`);
           }
           log("DIESEL REQUEST",`Indent #${req.indentNo} · ${req.truckNo} · ₹${req.amount} (⛽₹${dieselComp} 💵₹${cashComp})`);
-          setDrPinDisplay(pin); setDrLastIndentNo(req.indentNo);
+          setDrPinDisplay(pin); setDrLastIndentNo(req.indentNo); setDrLastReq(req);
           setDrTruckNo(""); setDrAmount(""); setDrDieselAmt(""); setDrCashAmt(""); setDrPumpId("");
           } catch(_e) { _dg.failed("Error in the app: "+(_e&&_e.message||_e)); throw _e; }
           finally { _drInFlight = false; setDrBusy(false); }
@@ -20412,7 +20396,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                   // the real sequence. This flag comes from useDB's own ready signal
                   // (same one already used elsewhere in this file for an identical race).
                   // A confirmed request for this vehicle blocks a new one — shown up front so no click is wasted.
-                  const _blocked = _truck ? confirmedBlock(dieselRequests, drTruckNo) : null;
+                  const _blocked = _truck ? createBlock(dieselRequests, drTruckNo) : null;
                   const _ready   = _truck && _diesel && _cash && _pump && dieselRequestsReady && !_blocked;
                   const checks = [
                     {ok:_truck,  msg:"Truck number (min 6 chars)"},
@@ -20427,7 +20411,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                         <div style={{background:C.red+"11",border:`1.5px solid ${C.red}`,borderRadius:10,padding:"10px 12px",
                           color:C.red,fontSize:12,fontWeight:700,lineHeight:1.5}}>
                           ⛔ {_blocked.message}
-                          <div style={{marginTop:4,color:C.text,fontWeight:800}}>Confirmed request: Indent #{_blocked.indentNo} · {drTruckNo.trim().toUpperCase()}</div>
+                          <div style={{marginTop:4,color:C.text,fontWeight:800}}>{_blocked.kind==="open"?"Open":"Confirmed"} request: Indent #{_blocked.indentNo} · {drTruckNo.trim().toUpperCase()}</div>
                         </div>
                       )}
                       {!_ready && (
@@ -20448,35 +20432,14 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                         disabled={!_ready||drBusy}
                         style={{opacity:_ready?1:0.4,cursor:_ready?"pointer":"not-allowed",
                           transition:"opacity 0.2s"}}>
-                        {!dieselRequestsReady ? "⏳ Loading existing indents…" : _blocked ? `⛔ Indent #${_blocked.indentNo} is confirmed for this vehicle` : drBusy ? "⏳ Creating…" : `⛽ Generate Indent #${nextNo||"—"} + Driver PIN`}
+                        {!dieselRequestsReady ? "⏳ Loading existing indents…" : _blocked ? `⛔ Indent #${_blocked.indentNo} is ${_blocked.kind} for this vehicle` : drBusy ? "⏳ Creating…" : `⛽ Generate Indent #${nextNo||"—"} + Driver PIN`}
                       </Btn>
                     </>
                   );
                 })()}
 
-                {/* PIN reveal after creation */}
-                {drPinDisplay && (
-                  <div style={{background:C.teal+"11",border:`2px solid ${C.teal}`,
-                    borderRadius:12,padding:"16px",textAlign:"center"}}>
-                    <div style={{color:C.muted,fontSize:11,marginBottom:4}}>
-                      INDENT #{drLastIndentNo} · DRIVER PIN
-                    </div>
-                    <div style={{fontFamily:"monospace",fontSize:44,fontWeight:800,
-                      color:C.teal,letterSpacing:10}}>{drPinDisplay}</div>
-                    <div style={{color:C.muted,fontSize:11,marginTop:8,lineHeight:1.5}}>
-                      Tell this PIN to the driver before he leaves.<br/>
-                      Pump must enter this PIN to confirm diesel dispensed.
-                    </div>
-                    <div style={{background:C.orange+"11",border:`1px solid ${C.orange}33`,
-                      borderRadius:8,padding:"8px 10px",marginTop:8,fontSize:11,color:C.orange,
-                      textAlign:"left",lineHeight:1.5}}>
-                      ⚠ Verify Diesel ₹{(+drDieselAmt||+drCashAmt||0).toLocaleString("en-IN")} and Cash totals are correct before sharing PIN.<br/>
-                      Once pump confirms with PIN, amounts are locked.
-                    </div>
-                    <Btn onClick={()=>setDrPinDisplay(null)} sm outline color={C.muted}
-                      style={{marginTop:10}}>Dismiss</Btn>
-                  </div>
-                )}
+                {/* PIN reveal after creation (shared with the fast /diesel page) */}
+                {drPinDisplay && drLastReq && <DieselPinReveal r={drLastReq} C={C} fmt={fmt} onDismiss={()=>{setDrPinDisplay(null);setDrLastReq(null);}} />}
               </div>
             )}
 

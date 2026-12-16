@@ -19,3 +19,21 @@ export function sameFormAlready(requests, f) {
     String(r.pumpId || "") === String(f.pumpId || "") && r.date === f.date &&
     Number(r.dieselAmount ?? r.amount) === Number(f.dieselAmount) && Number(r.cashAmount || 0) === Number(f.cashAmount || 0)) || null;
 }
+
+// A vehicle may have only ONE open request at a time. To make another: edit the existing one (by its number), or the
+// owner deletes it first. -> { indentNo, message } | null
+export function openBlock(requests, truckNo) {
+  const t = normTruck(truckNo);
+  if (!t) return null;
+  const hit = (requests || []).find((r) => r && r.status === "open" && normTruck(r.truckNo) === t);
+  return hit ? { indentNo: hit.indentNo, message: `This vehicle already has an open diesel request: Indent #${hit.indentNo}. Edit that request (Indent #${hit.indentNo}), or ask the owner to delete it, and then create a new one.` } : null;
+}
+
+// The reason a new request cannot be made for this vehicle, if any: a confirmed request first, then an open one.
+// -> { kind: "confirmed" | "open", indentNo, message } | null
+export function createBlock(requests, truckNo) {
+  const c = confirmedBlock(requests, truckNo);
+  if (c) return { kind: "confirmed", ...c };
+  const o = openBlock(requests, truckNo);
+  return o ? { kind: "open", ...o } : null;
+}
