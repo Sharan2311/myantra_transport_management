@@ -16,4 +16,11 @@ t("the rest of the row is unchanged", () => {
   const r = row(base);
   assert.deepEqual([r.id, r.indent_no, r.truck_no, r.pump_id, r.amount, r.diesel_amount, r.cash_amount, r.requested_by, r.date, r.pin, r.trip_id, r.lr_no, r.created_by, r.created_at], ["a", 5, "KA32B1234", "p", 5000, 5000, 0, "u", "2026-12-16", "1234", null, null, "u", "t"]);
 });
+t("full tank: full_tank is written only when set (a project without the column keeps working for normal requests)", () => {
+  const base = { id: "a", indentNo: 5, truckNo: "KA32B1234", pumpId: "p1", amount: 0, dieselAmount: 0, cashAmount: 0, date: "2026-12-18", pin: "1234", status: "open", createdBy: "u", createdAt: "x" };
+  assert.equal(row({ ...base, fullTank: true }).full_tank, true);
+  assert.equal(row({ ...base, fullTank: true }).status, "open");
+  assert.ok(!("full_tank" in row(base)));
+  assert.ok(!("full_tank" in row({ ...base, fullTank: false })));
+});
 console.log(k + " tests passed");

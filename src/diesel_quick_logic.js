@@ -10,7 +10,7 @@ export const isQuickRoute = (pathname) => /^\/diesel\/?$/.test(String(pathname |
 
 // Database row -> the shape the duplicate rules (diesel_create_guard.js) read.
 export const mapRequestRow = (r) => ({ id: r.id, indentNo: r.indent_no, truckNo: r.truck_no, pumpId: r.pump_id, status: r.status, loanAdded: !!r.loan_added,
-  date: r.date, pin: r.pin, amount: +(r.amount || 0), dieselAmount: r.diesel_amount != null ? +r.diesel_amount : null, cashAmount: r.cash_amount != null ? +r.cash_amount : null });
+  fullTank: r.full_tank === true, date: r.date, pin: r.pin, amount: +(r.amount || 0), dieselAmount: r.diesel_amount != null ? +r.diesel_amount : null, cashAmount: r.cash_amount != null ? +r.cash_amount : null });
 
 // Same numbering as the full screen: highest number below 10000, plus one. rows = [{indent_no}]
 export const nextIndentFrom = (rows) => {
