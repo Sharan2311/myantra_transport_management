@@ -1,4 +1,5 @@
 // ─── db.js — all Supabase read/write operations ────────────────────────────
+import { confirmError } from './diesel_full_tank.js';
 import { supabase } from './supabase.js'
 import { mergeVehicleForSave } from './vehicle_merge.js'
 import { normalizeUtr, utrLikePattern } from './utr_check.js'
@@ -800,6 +801,7 @@ export const DB = {
         loanAddedAmount: r.loan_added_amount!=null ? +(r.loan_added_amount) : null,
         loanAddedBy: r.loan_added_by||'',
         loanAddedAt: r.loan_added_at||'',
+        fullTank: r.full_tank===true,
       }));
     } catch(e) { console.warn('mye_diesel_requests not ready:', e.message); return []; }
   },
@@ -840,6 +842,10 @@ export const DB = {
     return { success: false, error: `Could not claim a unique indent number after ${maxAttempts} attempts — try again.` };
   },
   saveDieselRequest: async (r) => {
+    // A full tank has no real amount until one is entered: it may stay open, but never be confirmed / attached without it.
+    if (r.fullTank && r.status && r.status !== 'open' && r.status !== 'rejected') {
+      const msg = confirmError(r, r.confirmedAmount); if (msg) throw new Error(msg);
+    }
     const { error } = await supabase.from('mye_diesel_requests').upsert({
       id: r.id,
       indent_no: r.indentNo,
@@ -882,6 +888,8 @@ export const DB = {
       owner_verified_at: r.ownerVerifiedAt||'',
       remark: r.remark||'',
       loan_added: r.loanAdded===true,
+      // written only when set, so saving works on a project that has no full_tank column yet
+      ...(r.fullTank ? { full_tank: true } : {}),
       // written only when set, so saving works before the no_auto_attach column exists on a project
       ...(r.noAutoAttach ? { no_auto_attach: true } : {}),
       // trip picked at confirmation (pump operator or owner); the owner's app attaches to it — see diesel_autoattach.js
@@ -1222,6 +1230,7 @@ export const DB = {
           requestedBy: r.requested_by||'', date: r.date, pin: r.pin, status: r.status,
           confirmedAmount: r.confirmed_amount!=null ? +(r.confirmed_amount) : null,
           confirmedReason: r.confirmed_reason, confirmedAt: r.confirmed_at,
+          fullTank: r.full_tank===true,
           tripId: r.trip_id, lrNo: r.lr_no, createdBy: r.created_by, createdAt: r.created_at,
           ownerVerified: r.owner_verified||false, ownerVerifiedBy: r.owner_verified_by||'', ownerVerifiedAt: r.owner_verified_at||'',
         }));

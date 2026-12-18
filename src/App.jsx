@@ -10,6 +10,7 @@ import { stamp, addedLabel } from "./txn_stamp.js";
 import { receiptClashes, receiptLabel } from "./bill_identity.js";
 import { lastEmployeeForVehicle } from "./emp_history.js";
 import { createBlock } from "./diesel_create_guard.js";
+import { validateCreate, createDieselPart, FULL_TANK_LABEL, confirmError, fullTankPending } from "./diesel_full_tank.js";
 import { C, fmt } from "./theme.js";
 import { pumpOwedAmount } from "./diesel_owed.js";
 import { parsePumpSlipEntries } from "./pump_slip_parse.js";
@@ -13643,6 +13644,7 @@ function BulkBillsPanel({ dieselRequests=[], setDieselRequests, pumps=[], vehicl
     const cur = dieselRequests.find(r=>r.id===request.id);
     if(!cur || !(cur.status==="open" || ((cur.status==="confirmed"||cur.status==="attached") && !(String(cur.receiptNo||"").trim()||cur.receiptImagePath)))){ setErrs(p=>({...p,[item.id]:`Indent #${request.indentNo} was changed by someone else (now ${cur?cur.status:"missing"}). Nothing was saved.`})); return; }
     const attachOnly = cur.status!=="open"; // already confirmed by the pump: only add the bill as proof, status and amounts untouched
+    if(!attachOnly){ const _fe=confirmError(cur, amount); if(_fe){ setErrs(p=>({...p,[item.id]:_fe+" The bill amount is missing or zero."})); return; } }
     setBusy(p=>({...p,[item.id]:true}));
     try {
       // fixed file name per bill, so a retry overwrites the same file instead of leaving copies behind
@@ -13946,6 +13948,8 @@ function DieselReceiptScan({ selected, pumps, dieselRequests=[], cashAmount, use
       const forceReview = user?.role==="pump_uploader";
 
       if (!anyMismatch && !forceReview) {
+        { const _fe = confirmError(selected, data.amount);   // full tank: the bill must give a real amount
+          if (_fe) { setError(_fe + " The bill's amount could not be read."); setState("error"); return; } }
         // Clean match → auto-confirm, override diesel amount, recalc total, no image stored
         const origDiesel = selected.dieselAmount ?? selected.amount;
         const origCash    = selected.cashAmount   ?? 0;
@@ -17267,6 +17271,8 @@ function PumpPortal({dieselRequests=[], setDieselRequests, pumps=[], pumpPayment
     if(!selected) return;
     if(confirming) return; // extra safety net — should be unreachable given the keyPress guard above, but never allow two saves to overlap
     if(pin !== selected.pin) { setPinError(true); setPinEntry(""); return; }
+    { const _fe = confirmError(selected, newDieselAmt !== "" ? +newDieselAmt : null);   // full tank: the real diesel amount is mandatory
+      if(_fe) { setPinEntry(""); alert("🚫 "+_fe+"\n\nNothing was confirmed."); return; } }
     setConfirming(true);
     // Resolve confirmed diesel and cash — fall back to original if operator left blank
     const origDiesel = selected.dieselAmount ?? selected.amount;
@@ -17607,7 +17613,7 @@ function PumpPortal({dieselRequests=[], setDieselRequests, pumps=[], pumpPayment
                 <div style={{color:C.orange,fontSize:11,fontWeight:700,textTransform:"uppercase",letterSpacing:1,marginBottom:10}}>Authorised Amount</div>
                 <div style={{display:"flex",justifyContent:"space-between",padding:"6px 0",borderBottom:`1px solid ${C.orange}22`,fontSize:14}}>
                   <span style={{color:C.muted}}>⛽ Diesel</span>
-                  <span style={{fontWeight:800,color:C.orange}}>{fmt(_origDiesel)}</span>
+                  <span style={{fontWeight:800,color:C.orange}}>{selected.fullTank ? "FULL TANK" : fmt(_origDiesel)}</span>
                 </div>
                 <div style={{display:"flex",justifyContent:"space-between",padding:"6px 0",borderBottom:`1px solid ${C.orange}22`,fontSize:14}}>
                   <span style={{color:C.muted}}>💵 Cash</span>
@@ -17617,14 +17623,14 @@ function PumpPortal({dieselRequests=[], setDieselRequests, pumps=[], pumpPayment
                   <span style={{color:C.text,fontWeight:700}}>Total</span>
                   <span style={{fontWeight:800,fontSize:18,color:C.orange}}>{fmt(_origDiesel+_origCash)}</span>
                 </div>
-                <div style={{color:C.muted,fontSize:11,marginTop:6}}>Fill exactly these amounts OR enter actual below if different</div>
+                <div style={{color:selected.fullTank?C.red:C.muted,fontWeight:selected.fullTank?700:400,fontSize:11,marginTop:6}}>{selected.fullTank ? "FULL TANK — enter the actual diesel amount below. It cannot be confirmed without it." : "Fill exactly these amounts OR enter actual below if different"}</div>
               </div>
               {/* Edit fields: diesel + cash separately */}
               <div style={{background:C.card,borderRadius:12,padding:"14px 16px",display:"flex",flexDirection:"column",gap:10}}>
                 <div style={{color:C.text,fontWeight:700,fontSize:13}}>⚠ Amounts Different? Enter Actual</div>
                 <div style={{display:"flex",gap:10}}>
                   <div style={{flex:1}}>
-                    <Field label="⛽ Actual Diesel (₹)" value={newDieselAmt} onChange={setNewDieselAmt} type="number" placeholder={String(_origDiesel)}/>
+                    <Field label={selected.fullTank ? "⛽ Actual Diesel (₹) — FULL TANK, required" : "⛽ Actual Diesel (₹)"} value={newDieselAmt} onChange={setNewDieselAmt} type="number" placeholder={selected.fullTank ? "Enter amount filled" : String(_origDiesel)}/>
                   </div>
                   <div style={{flex:1}}>
                     <Field label="💵 Actual Cash (₹)" value={newCashAmt} onChange={setNewCashAmt} type="number" placeholder={String(_origCash)}/>
@@ -17993,6 +17999,7 @@ function DieselReceiptReviewCard({ req, pumps, dieselRequests=[], user, log, vie
         return;
       }
     }
+    { const _fe = confirmError(req, req.extractedAmount); if (_fe) { alert("🚫 "+_fe+"\n\nNothing was saved."); return; } }
     setApproving(true);
     try {
       const dieselAmount = req.extractedAmount ?? req.dieselAmount ?? req.amount;
@@ -18316,6 +18323,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
   useEffect(()=>{ if(dieselRequestsReady && drReadyMs.current==null) drReadyMs.current = Date.now()-drOpenAt.current; },[dieselRequestsReady]);
   const [drAmount,       setDrAmount]       = useState("");
   const [drDieselAmt,    setDrDieselAmt]    = useState(""); // diesel component
+  const [drFullTank,    setDrFullTank]    = useState(false); // full tank: no amount now, entered when confirmed
   const [drCashAmt,      setDrCashAmt]      = useState(""); // cash component
   const [drPumpId,       setDrPumpId]       = useState("");
   const [drPinDisplay,   setDrPinDisplay]   = useState(null);
@@ -20183,12 +20191,11 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
           const _stop = (msg, shown) => { _dg.blocked(msg); alert(shown||msg); };
           if (!drTruckNo.trim() || drTruckNo.trim().length < 6) { _stop("Enter complete truck number (min 6 characters)"); return; }
           if (!dieselRequestsReady) { _stop("Existing indents still loading (form not ready)", "Still loading existing indent numbers — please wait a moment and try again."); return; }
-          const dieselComp = +drDieselAmt || 0;
+          const _mode = drFullTank ? "full" : "amount";
+          const dieselComp = createDieselPart(_mode, drDieselAmt);
           const cashComp   = +drCashAmt   || 0;
           const totalAmt   = dieselComp + cashComp;
-          if (dieselComp <= 0) { _stop("Diesel amount is required and must be greater than ₹0"); return; }
-          if (drCashAmt === "") { _stop("Cash amount is required — enter 0 if no cash is being given"); return; }
-          if (!drPumpId)       { _stop("Select a Petrol Pump — it is mandatory for diesel requests"); return; }
+          { const _ve = validateCreate({ truck: drTruckNo, mode: _mode, diesel: drDieselAmt, cash: drCashAmt, pumpId: drPumpId }); if (_ve) { _stop(_ve); return; } }
           // A confirmed request (diesel already issued, no LR yet) blocks a new one for this vehicle.
           // One vehicle, one request at a time: a confirmed request, or an open one, blocks a new request.
           const _blk = createBlock(dieselRequests, drTruckNo);
@@ -20197,7 +20204,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
           _drInFlight = true; setDrBusy(true);
           try {
           const pin = genUniquePinForTruck(drTruckNo);
-          const _sig = [drTruckNo.trim().toUpperCase(), dieselComp, cashComp, drPumpId].join("|");
+          const _sig = [drTruckNo.trim().toUpperCase(), dieselComp, cashComp, drPumpId, drFullTank ? "FT" : ""].join("|");
           if (!_drFormId || _drFormSig !== _sig) { _drFormId = uid(); _drFormSig = _sig; }   // edited form = new form
           const formId = _drFormId;
           const buildRecord = (indentNo) => ({
@@ -20207,6 +20214,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
             amount:totalAmt,
             dieselAmount: dieselComp,
             cashAmount:   cashComp,
+            ...(drFullTank ? { fullTank: true } : {}),
             date:today(), pin, status:"open",
             requestedBy: user.username,
             createdBy:user.username, createdAt:nowTs(),
@@ -20235,9 +20243,9 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
             if(DB.saveVehicle) DB.saveVehicle(nv).catch(()=>{});
             log("AUTO-CREATE VEHICLE",`${tn} (from diesel indent)`);
           }
-          log("DIESEL REQUEST",`Indent #${req.indentNo} · ${req.truckNo} · ₹${req.amount} (⛽₹${dieselComp} 💵₹${cashComp})`);
+          log("DIESEL REQUEST",`Indent #${req.indentNo} · ${req.truckNo} · ${drFullTank ? "FULL TANK" : "₹"+req.amount} (⛽${drFullTank ? "full" : "₹"+dieselComp} 💵₹${cashComp})`);
           setDrPinDisplay(pin); setDrLastIndentNo(req.indentNo); setDrLastReq(req);
-          setDrTruckNo(""); setDrAmount(""); setDrDieselAmt(""); setDrCashAmt(""); setDrPumpId("");
+          setDrTruckNo(""); setDrAmount(""); setDrDieselAmt(""); setDrCashAmt(""); setDrPumpId(""); setDrFullTank(false);
           } catch(_e) { _dg.failed("Error in the app: "+(_e&&_e.message||_e)); throw _e; }
           finally { _drInFlight = false; setDrBusy(false); }
         };
@@ -20288,6 +20296,20 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                 {/* ── Diesel + Cash (both mandatory) ── */}
                 <div style={{display:"flex",gap:8}}>
                   <div style={{flex:1}}>
+                    <div style={{display:"flex",gap:4,marginBottom:4}}>
+                      {[[false,"Enter amount"],[true,"Full tank"]].map(([ft,lbl])=>(
+                        <button key={lbl} type="button" onClick={()=>setDrFullTank(ft)}
+                          style={{flex:1,padding:"5px 4px",fontSize:11,fontWeight:800,borderRadius:7,cursor:"pointer",
+                            border:`1.5px solid ${drFullTank===ft?C.orange:C.border}`,
+                            background:drFullTank===ft?C.orange+"1a":C.bg,color:drFullTank===ft?C.orange:C.muted}}>{lbl}</button>
+                      ))}
+                    </div>
+                    {drFullTank ? (
+                      <div style={{border:`1.5px solid ${C.orange}`,background:C.orange+"11",borderRadius:8,padding:"9px 10px",fontSize:13,fontWeight:800,color:C.orange}}>
+                        ⛽ FULL TANK
+                        <div style={{fontSize:10,fontWeight:600,color:C.muted}}>amount is entered when the pump confirms</div>
+                      </div>
+                    ) : (<>
                     <div style={{fontSize:10,fontWeight:700,marginBottom:3,
                       color:(+drDieselAmt||0)>0?C.teal:C.red,textTransform:"uppercase",letterSpacing:1}}>
                       ⛽ Diesel ₹ *
@@ -20298,6 +20320,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                       style={{width:"100%",boxSizing:"border-box",background:C.bg,
                         border:`1.5px solid ${(+drDieselAmt||0)>0?C.teal:drDieselAmt===""?C.border:C.red}`,
                         borderRadius:8,color:C.text,padding:"9px 12px",fontSize:14,outline:"none"}}/>
+                    </>)}
                   </div>
                   <div style={{flex:1}}>
                     <div style={{fontSize:10,fontWeight:700,marginBottom:3,
@@ -20383,7 +20406,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                 {/* ── Validation checklist + Generate button ── */}
                 {(()=>{
                   const _truck   = drTruckNo.trim().length >= 6;
-                  const _diesel  = (+drDieselAmt||0) > 0;
+                  const _diesel  = drFullTank || (+drDieselAmt||0) > 0;
                   const _cash    = drCashAmt !== "";
                   const _pump    = !!drPumpId;
                   // dieselRequestsReady guards a real bug that happened in production:
@@ -20400,7 +20423,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                   const _ready   = _truck && _diesel && _cash && _pump && dieselRequestsReady && !_blocked;
                   const checks = [
                     {ok:_truck,  msg:"Truck number (min 6 chars)"},
-                    {ok:_diesel, msg:"Diesel amount > ₹0"},
+                    {ok:_diesel, msg:"Diesel amount > ₹0 (or Full tank)"},
                     {ok:_cash,   msg:"Cash amount (enter 0 if none)"},
                     {ok:_pump,   msg:"Petrol pump selected"},
                     {ok:dieselRequestsReady, msg:"Existing indent numbers loaded"},
@@ -20694,10 +20717,12 @@ This was already dispensed — only delete if it was recorded in error.`;
                       <div style={{display:"flex",gap:8}}>
                         <div style={{flex:1}}>
                           <div style={{fontSize:10,color:C.muted,fontWeight:700,marginBottom:3}}>⛽ DIESEL ₹</div>
-                          <input type="number" value={editDieselAmt} onChange={e=>setEditDieselAmt(e.target.value)}
+                          {req.fullTank
+                            ? <div style={{border:`1.5px solid ${C.orange}`,background:C.orange+"11",borderRadius:8,padding:"8px 10px",fontSize:13,fontWeight:800,color:C.orange}}>FULL TANK</div>
+                            : <input type="number" value={editDieselAmt} onChange={e=>setEditDieselAmt(e.target.value)}
                             placeholder="0" style={{width:"100%",boxSizing:"border-box",background:C.bg,
                               border:`1.5px solid ${C.border}`,borderRadius:8,color:C.text,
-                              padding:"8px 10px",fontSize:13,outline:"none"}} />
+                              padding:"8px 10px",fontSize:13,outline:"none"}} />}
                         </div>
                         <div style={{flex:1}}>
                           <div style={{fontSize:10,color:C.muted,fontWeight:700,marginBottom:3}}>💵 CASH ₹</div>
@@ -20725,9 +20750,9 @@ This was already dispensed — only delete if it was recorded in error.`;
                       <div style={{display:"flex",gap:8}}>
                         <button onClick={async()=>{
                           if(!editTruckNo.trim()){alert("Enter truck number");return;}
-                          const d=+editDieselAmt||0, ca=+editCashAmt||0;
+                          const d=req.fullTank ? 0 : (+editDieselAmt||0), ca=+editCashAmt||0;   // a full tank keeps ₹0 diesel until the pump confirms
                           const total=d+ca;
-                          if(total<=0){alert("Enter Diesel and/or Cash amount");return;}
+                          if(total<=0 && !req.fullTank){alert("Enter Diesel and/or Cash amount");return;}
                           const updated={...req,
                             truckNo:editTruckNo.trim().toUpperCase(),
                             amount:total, dieselAmount:d, cashAmount:ca,
@@ -20975,6 +21000,7 @@ This was already dispensed — only delete if it was recorded in error.`;
               const _origDiesel = e.app?.dieselAmount ?? e.app?.amount ?? 0;
               const _origCash   = e.app?.cashAmount   ?? 0;
               const _anyChg     = _confDiesel !== _origDiesel || _confCash !== _origCash;
+              { const _fe = confirmError(e.app, _confDiesel); if(_fe){ alert("🚫 "+_fe+"\n\nNothing was confirmed."); return prev; } }
               const upd={
                 ...e.app, status:"confirmed", confirmed:true,
                 dieselAmount:    _confDiesel,
@@ -21223,6 +21249,7 @@ This was already dispensed — only delete if it was recorded in error.`;
             const _odD = a?.dieselAmount ?? a?.amount ?? 0;
             const _odC = a?.cashAmount   ?? 0;
             const _sc  = _cD !== _odD || _cC !== _odC;
+            { const _fe = confirmError(a, _cD); if(_fe){ alert("🚫 "+_fe+"\n\nNothing was confirmed."); return; } }
             const upd={
               ...a, status:"confirmed", confirmed:true,
               dieselAmount:    _cD, cashAmount:_cC, amount:_cT,

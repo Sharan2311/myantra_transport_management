@@ -65,4 +65,12 @@ await t("owner tools: no loan button once attached/loaned (canLoan false); Save 
   const d = tools(base, { canLoan: false, draft: "new text" });
   assert.ok(d.includes("Save") && d.includes("new text"));
 });
+await t("full tank: pending shows FULL TANK (not ₹0) and no total; once confirmed shows the real amount", () => {
+  const pend = { ...base, status: "open", lrNo: "", receiptNo: "", fullTank: true, amount: 0, dieselAmount: 0, cashAmount: 0 };
+  const h = render(pend);
+  assert.ok(h.includes("FULL TANK") && h.includes("amount pending") && !h.includes(">Total<"));
+  const done = render({ ...pend, status: "confirmed", confirmedAmount: 4200, dieselAmount: 4200, amount: 4200 });
+  assert.ok(done.includes("₹4,200") && done.includes("(FULL TANK)") && !done.includes("amount pending"));
+  assert.ok(!render(base).includes("FULL TANK"));   // a normal request is unchanged
+});
 console.log(`\n${n} passed`);
