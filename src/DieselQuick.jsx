@@ -13,7 +13,8 @@ import { DieselReqCard, DieselPinReveal } from "./DieselReqCard.jsx";
 import { receiptLabel } from "./bill_identity.js";
 import { hasBill } from "./diesel_by_day.js";
 import { pumpOwedAmount } from "./diesel_owed.js";
-import { canRequestDiesel, loginFromRows, mapRequestRow, nextIndentFrom, pickPin, validateRequest, deductionWarning } from "./diesel_quick_logic.js";
+import { canRequestDiesel, loginFromRows, mapRequestRow, nextIndentFrom, pickPin, deductionWarning } from "./diesel_quick_logic.js";
+import { validateCreate, createDieselPart } from "./diesel_full_tank.js";
 
 const today = () => new Date().toISOString().split("T")[0];
 const uid = () => Math.random().toString(36).slice(2, 9).toUpperCase();
@@ -33,6 +34,7 @@ export default function DieselQuick() {
   const [lu, setLu] = useState(""), [lp, setLp] = useState(""), [lerr, setLerr] = useState(""), [lbusy, setLbusy] = useState(false);
   const [truck, setTruck] = useState("");
   const [diesel, setDiesel] = useState("");
+  const [fullTank, setFullTank] = useState(false);
   const [cash, setCash] = useState("");
   const [pumpId, setPumpId] = useState("");
   const [sugg, setSugg] = useState([]);
@@ -94,14 +96,14 @@ export default function DieselQuick() {
     if (inFlight.current) return;
     const dg = startDiag("Diesel request (fast page)", logFn);
     const stop = (m) => { dg.blocked(m); alert(m); };
-    const v = validateRequest({ truck, diesel, cash, pumpId });
+    const v = validateCreate({ truck, mode: fullTank ? "full" : "amount", diesel, cash, pumpId });
     if (v) return stop(v);
     if (!canRequestDiesel(user)) return stop("You are not allowed to create diesel requests.");
     inFlight.current = true; setBusy(true); setSlow(false);
     const slowT = setTimeout(() => setSlow(true), 8000);
     try {
       const tn = truck.trim().toUpperCase().replace(/\s+/g, "");
-      const dieselComp = +diesel, cashComp = +cash;
+      const dieselComp = createDieselPart(fullTank ? "full" : "amount", diesel), cashComp = +cash;
       // This vehicle's own requests + the highest indent number: two tiny queries, in parallel.
       const [rq, hi] = await Promise.all([
         supabase.from("mye_diesel_requests").select("id,indent_no,truck_no,pump_id,status,loan_added,date,pin,amount,diesel_amount,cash_amount").eq("truck_no", tn).limit(200),
@@ -112,16 +114,16 @@ export default function DieselQuick() {
       const blk = createBlock(mine, tn);   // one vehicle, one request at a time: confirmed or open blocks a new one
       if (blk) { stop(`Blocked: ${blk.kind} Indent #${blk.indentNo} exists for ${tn}\n\n${blk.message}`); return; }
       const pin = pickPin(mine, tn);
-      const sig = [tn, dieselComp, cashComp, pumpId].join("|");
+      const sig = [tn, dieselComp, cashComp, pumpId, fullTank ? "FT" : ""].join("|");
       if (!form.current.id || form.current.sig !== sig) form.current = { id: uid(), sig };
-      const build = (indentNo) => ({ id: form.current.id, indentNo, truckNo: tn, pumpId, amount: dieselComp + cashComp, dieselAmount: dieselComp, cashAmount: cashComp,
+      const build = (indentNo) => ({ id: form.current.id, indentNo, truckNo: tn, pumpId, amount: dieselComp + cashComp, dieselAmount: dieselComp, cashAmount: cashComp, ...(fullTank ? { fullTank: true } : {}),
         date: today(), pin, status: "open", requestedBy: user.username, createdBy: user.username, createdAt: nowTs() });
       const res = await DB.createDieselRequestSafe(build, nextIndentFrom(hi.data));
       if (!res.success) { dg.failed(res.error || "unknown error"); alert("Could not create diesel request: " + res.error); return; }
       form.current = { id: null, sig: "" };
       const req = res.record;
       dg.done(`Indent #${req.indentNo}${res.attempts > 1 ? ` · ${res.attempts} tries` : ""}${res.alreadySaved ? " · already saved" : ""}`);
-      log("DIESEL REQUEST", `Indent #${req.indentNo} · ${req.truckNo} · ₹${req.amount} (⛽₹${dieselComp} 💵₹${cashComp}) · fast page`);
+      log("DIESEL REQUEST", `Indent #${req.indentNo} · ${req.truckNo} · ${fullTank ? "FULL TANK" : "₹" + req.amount} (⛽${fullTank ? "full" : "₹" + dieselComp} 💵₹${cashComp}) · fast page`);
       // A vehicle the system does not know yet is added (same as the full screen).
       if (!(veh)) {
         try {
@@ -133,7 +135,7 @@ export default function DieselQuick() {
         } catch (_) { /* the request itself is saved; the vehicle can be added later */ }
       }
       setDone(req);
-      setTruck(""); setDiesel(""); setCash(""); setPumpId(""); setVeh(null);
+      setTruck(""); setDiesel(""); setFullTank(false); setCash(""); setPumpId(""); setVeh(null);
     } catch (e) {
       dg.failed("Error in the app: " + (e?.message || e));
       alert("The request was NOT confirmed as saved: " + (e?.message || e) + "\n\nIt may or may not have been saved. Tap again — the same form will not create a second request.");
@@ -174,7 +176,7 @@ export default function DieselQuick() {
 
   if (!canRequestDiesel(user)) return <div style={page}><div style={card}><b>Not allowed.</b><div style={{ marginTop: 8, color: C.muted, fontSize: 14 }}>Your login cannot create diesel requests.</div></div></div>;
   const w = deductionWarning(veh);
-  const total = (+diesel || 0) + (+cash || 0);
+  const total = (fullTank ? 0 : (+diesel || 0)) + (+cash || 0);
   return (
     <div style={page}>
       <div style={{ ...card, background: "transparent", padding: "0 2px" }}>
@@ -196,7 +198,16 @@ export default function DieselQuick() {
           {sugg.length > 0 && <div style={{ marginTop: 6, display: "flex", flexWrap: "wrap", gap: 6 }}>{sugg.map((s) => <button key={s.truck_no} onClick={() => setTruck(s.truck_no)} style={{ background: C.card2, color: C.text, border: `1px solid ${C.border}`, borderRadius: 16, padding: "6px 10px", fontSize: 13 }}>{s.truck_no}{s.owner_name ? " · " + s.owner_name : ""}</button>)}</div>}
           {blockMsg && <div style={{ marginTop: 8, background: C.red + "14", border: `1px solid ${C.red}`, color: C.red, borderRadius: 8, padding: 10, fontSize: 13, fontWeight: 700 }}>{blockMsg}</div>}
           <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
-            <div style={{ flex: 1 }}><div style={lab}>⛽ Diesel ₹ *</div><input type="number" inputMode="numeric" value={diesel} onChange={(e) => setDiesel(e.target.value)} placeholder="Required" style={inp} /></div>
+            <div style={{ flex: 1 }}>
+              <div style={{ display: "flex", gap: 4, marginBottom: 4 }}>
+                {[[false, "Enter amount"], [true, "Full tank"]].map(([ft, lbl]) => (
+                  <button key={lbl} type="button" onClick={() => setFullTank(ft)} style={{ flex: 1, padding: "7px 4px", fontSize: 12, fontWeight: 800, borderRadius: 8, border: `1.5px solid ${fullTank === ft ? C.orange : C.border}`, background: fullTank === ft ? C.orange + "1a" : C.bg, color: fullTank === ft ? C.orange : C.muted }}>{lbl}</button>
+                ))}
+              </div>
+              {fullTank
+                ? <div style={{ border: `1.5px solid ${C.orange}`, background: C.orange + "11", borderRadius: 10, padding: "10px 12px", fontWeight: 800, color: C.orange, fontSize: 15 }}>⛽ FULL TANK<div style={{ fontSize: 10, fontWeight: 600, color: C.muted }}>amount is entered when the pump confirms</div></div>
+                : <><div style={lab}>⛽ Diesel ₹ *</div><input type="number" inputMode="numeric" value={diesel} onChange={(e) => setDiesel(e.target.value)} placeholder="Required" style={inp} /></>}
+            </div>
             <div style={{ flex: 1 }}><div style={lab}>💵 Cash ₹ *</div><input type="number" inputMode="numeric" value={cash} onChange={(e) => setCash(e.target.value)} placeholder="0 if none" style={inp} /></div>
           </div>
           {total > 0 && <div style={{ marginTop: 8, color: C.teal, fontWeight: 700 }}>Total: {inr(total)}</div>}

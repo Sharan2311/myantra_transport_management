@@ -21,5 +21,7 @@ export const dieselRequestInsertRow = (record) => {
     confirmed_by: confirmed ? (record.confirmedBy || null) : null,
     trip_id: null, lr_no: null,
     created_by: record.createdBy, created_at: record.createdAt,
+    // written only for a full tank, so a project without the column keeps working for every normal request
+    ...(record.fullTank ? { full_tank: true } : {}),
   };
 };
