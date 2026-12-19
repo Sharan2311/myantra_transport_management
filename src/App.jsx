@@ -34,6 +34,7 @@ import { employeeLoanBook, emptyBook, groupByOwner, loanReportHtml } from "./emp
 import { draftStatus, searchAdvices } from "./advice_mail.js";
 import { checkInvoiceLine, extraDeductionItems, splitShortage, appInvoiceTotals, holdsByInvoice, cleanAdvices } from "./advice_check.js";
 import { restrictToSelection, diCat, tripHasCategory, followupByVehicle, followupHtml } from "./di_category.js";
+import { normParty, partyOptions, matchesParty, buildPartyStatement, partyStatementHtml } from "./party_statement.js";
 import { bookableLoanRecovery, PREV_YEAR_TYPE } from "./loan_ledger_logic.js";
 import { findPayment, normRef } from "./payment_finder.js";
 import { reconcileScreenshot } from "./payment_reconcile.js";
@@ -15846,6 +15847,8 @@ function PartyPortal({trips, setTrips, employees, users, user, log, selectedFY, 
   const [showAssign,   setShowAssign]  = useState(false);
   const [pdfUploading, setPdfUploading]= useState(false);
   const [searchQ,      setSearchQ]     = useState("");
+  const [partyInput,   setPartyInput]  = useState(""); // text typed in the Party box
+  const [partyFilter,  setPartyFilter] = useState(""); // normalized party name once it matches a real party ("" = all parties)
   const [dateFrom,     setDateFrom]    = useState("");
   const [dateTo,       setDateTo]      = useState("");
   // New table filters — independent of the workflow-stage tabs above.
@@ -15919,6 +15922,7 @@ function PartyPortal({trips, setTrips, employees, users, user, log, selectedFY, 
         || partyDiRowsFor(t).some(d=>(d.diNo||"").toLowerCase().includes(q));
       if(!matches) return false;
     }
+    if(!matchesParty(t, partyFilter)) return false;
     if(dateFrom && (t.date||"") < dateFrom) return false;
     if(dateTo && (t.date||"") > dateTo) return false;
     if(employeeFilter && t.assignedEmpId!==employeeFilter) return false;
@@ -16183,6 +16187,32 @@ function PartyPortal({trips, setTrips, employees, users, user, log, selectedFY, 
   const filteredTripIds = tableGroups.map(g=>g.trip.id);
   const filteredTotal   = tableGroups.reduce((s,{trip:t,rows}) => s + rows.reduce((rs,d)=>rs+rowAmt(t,d),0), 0);
 
+  // Party names to pick from: the trips this user can see (Paid excluded, same as the table), most trips first.
+  const partyOpts = partyOptions(currentList);
+  const partyDisplay = (partyOpts.list.find(o=>o.key===partyFilter)||{}).name || "";
+  const onPartyInput = (v) => {
+    setPartyInput(v);
+    const hit = partyOpts.list.find(o=>normParty(o.name)===normParty(v));
+    setPartyFilter(hit ? hit.key : "");
+  };
+
+  // Statement of the chosen party: invoice by invoice, from exactly the rows the table shows (so Paid stay out and the other filters apply).
+  const exportPartyStatement = () => {
+    if(!partyFilter) { alert("Pick a party first."); return; }
+    if(tableGroups.length===0) { alert("No trips match the current filters for this party."); return; }
+    const st = buildPartyStatement(tableGroups, rowAmt);
+    const parts = [];
+    if(billStatusFilter!=="all") parts.push(`Status: ${billStatusFilter==="not_billed"?"Not Billed":billStatusFilter==="sent"?"Sent for Billing":billStatusFilter==="billed"?"Billed":"Paid"}`);
+    if(dateFrom||dateTo) parts.push(`Date: ${dateFrom||"start"} to ${dateTo||"today"}`);
+    if(searchQ.trim()) parts.push(`Search: "${searchQ.trim()}"`);
+    parts.push("Paid trips not included");
+    const html = partyStatementHtml(st, { partyName: partyDisplay, company: RC.companyName, generated: new Date().toLocaleString("en-IN"), fmt, logo: RC.logoSrc||"", filterSummary: parts.join(" · ") });
+    const w = window.open("","_blank");
+    if(!w){ alert("Allow pop-ups to generate the PDF."); return; }
+    w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Statement - ${partyDisplay.replace(/[<>&"]/g,"")}</title></head><body onload="window.print()">${html}</body></html>`);
+    w.document.close();
+  };
+
   // Generate a PDF of exactly what's currently shown — same filters, same
   // rows — for sending to an employee for follow-up. Not tied to any one
   // trip: reads tableGroups directly, so whatever the owner is looking at
@@ -16205,6 +16235,7 @@ function PartyPortal({trips, setTrips, employees, users, user, log, selectedFY, 
     if(catFilter!=="all") filterParts.push(`Category: ${catFilter==="NT"?"Non Trade (NT)":catFilter==="NA"?"Not available (NA)":"Trade (T)"}`);
     if(dateFrom||dateTo) filterParts.push(`Date: ${dateFrom||"start"} to ${dateTo||"today"}`);
     if(searchQ.trim()) filterParts.push(`Search: "${searchQ.trim()}"`);
+    if(partyFilter) filterParts.push(`Party: ${partyDisplay}`);
     const filterSummary = (filterParts.length ? filterParts.join(" · ") : "No filters applied — showing all") + " · Grouped by vehicle";
 
     const entries = groupsForPdf.flatMap(({trip:t, rows}) => rows.map(d => ({
@@ -16563,6 +16594,16 @@ function PartyPortal({trips, setTrips, employees, users, user, log, selectedFY, 
         <input type="date" value={dateTo} onChange={e=>setDateTo(e.target.value)}
           style={{background:C.bg,border:`1.5px solid ${C.border}`,borderRadius:10,color:C.text,padding:"9px 8px",fontSize:12,outline:"none"}}/>
         {(dateFrom||dateTo)&&<button onClick={()=>{setDateFrom("");setDateTo("");}} style={{background:"none",border:"none",color:C.red,cursor:"pointer",fontSize:14,fontWeight:700}}>✕</button>}
+      </div>
+
+      {/* Party filter + statement */}
+      <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+        <input list="pp-party-names" value={partyInput} onChange={e=>onPartyInput(e.target.value)} placeholder={`🏢 Party name (${partyOpts.list.length} parties) — type or pick`}
+          style={{flex:1,minWidth:200,background:C.bg,border:`1.5px solid ${partyFilter?C.purple:C.border}`,borderRadius:10,color:C.text,padding:"10px 12px",fontSize:13,outline:"none",boxSizing:"border-box"}}/>
+        <datalist id="pp-party-names">{partyOpts.list.map(o=><option key={o.key} value={o.name}>{o.count} trip{o.count>1?"s":""}</option>)}</datalist>
+        {partyInput && <button onClick={()=>{setPartyInput("");setPartyFilter("");}} style={{background:"none",border:"none",color:C.red,cursor:"pointer",fontSize:14,fontWeight:700}}>✕</button>}
+        {partyFilter && <button onClick={exportPartyStatement} style={{background:C.purple,border:"none",borderRadius:8,color:"#fff",fontSize:12,padding:"9px 12px",cursor:"pointer",fontWeight:800}}>📄 Statement PDF</button>}
+        {partyInput && !partyFilter && <span style={{fontSize:11,color:C.orange}}>Pick a party from the list — no exact match yet</span>}
       </div>
 
       {/* Employee filter */}
