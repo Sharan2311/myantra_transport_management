@@ -32,10 +32,12 @@ const isCopy = (name) => /\(\d+\)\.pdf$/i.test(name);
 const rank = (f) => (place(f).plant ? 0 : 2) + (isCopy(f.name) ? 1 : 0);
 
 export function buildInbox(files, { tripDis = new Set(), queuedDis = new Set() } = {}) {
-  const best = new Map(), problems = [];
+  const best = new Map(), bestInv = new Map(), problems = [];
   for (const f of files || []) {
     const { date } = place(f);
-    if (!date || /^desktop\.ini$/i.test(f.name) || invoiceNoFromName(f.name)) continue;
+    if (!date || /^desktop\.ini$/i.test(f.name)) continue;
+    const no = invoiceNoFromName(f.name);
+    if (no) { if (+f.size > 0 && (!bestInv.has(no) || rank(f) < rank(bestInv.get(no)))) bestInv.set(no, f); continue; }
     const di = diFromGrName(f.name);
     if (!di) { problems.push({ name: f.name, path: f.path, reason: "Not a GR or invoice file name from the portal" }); continue; }
     if (!(+f.size > 0)) { problems.push({ name: f.name, path: f.path, reason: "The file is empty" }); continue; }
@@ -51,6 +53,9 @@ export function buildInbox(files, { tripDis = new Set(), queuedDis = new Set() }
     if (!groups.has(key)) groups.set(key, { key, date, plant, items: [] });
     groups.get(key).items.push({ di, file });
   }
+  const invCount = new Map();
+  for (const f of bestInv.values()) { const p = place(f), k = `${p.date}|${p.plant}`; invCount.set(k, (invCount.get(k) || 0) + 1); }
+  groups.forEach((g) => { g.invoices = invCount.get(g.key) || 0; });
   const list = [...groups.values()].sort((a, b) => b.date.localeCompare(a.date) || a.plant.localeCompare(b.plant));
   list.forEach((g) => g.items.sort((a, b) => a.di.localeCompare(b.di)));
   return { groups: list, pending: list.reduce((s, g) => s + g.items.length, 0), done, queued, problems };

@@ -26,13 +26,16 @@ export function GrInboxView({ C, inbox, error, loading, selected, onToggle, onGr
           </div>
           {inbox.pending + inbox.done + inbox.queued === 0 && <div style={{ color: C.orange, fontWeight: 700, fontSize: 13 }}>⚠ No GR files were found in the Drive folders.</div>}
           {inbox.pending === 0 && inbox.done > 0 && inbox.queued === 0 && inbox.problems.length === 0 && <div style={{ color: C.green, fontWeight: 700, fontSize: 13 }}>✓ Every GR in Drive has a trip.</div>}
-          {inbox.pending > 0 && <div style={{ fontSize: 12, color: C.text }}>Tick only the GRs. For party orders, their invoices are picked from Drive automatically.</div>}
+          {inbox.pending > 0 && <div style={{ fontSize: 12, color: C.text }}>Tick only the GRs. You do not need to select invoices: for party orders they are picked from Drive automatically after you tap Add.</div>}
           {inbox.groups.map((g) => {
             const allOn = g.items.every((i) => selected.has(i.di));
             return (
               <div key={g.key} style={{ borderTop: `1px solid ${C.border}`, paddingTop: 8 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <div style={{ fontWeight: 800, fontSize: 13, color: C.text }}>{dmy(g.date)} · {g.plant || "no plant folder"} <span style={{ color: C.muted, fontWeight: 600 }}>({g.items.length})</span></div>
+                  <div>
+                    <div style={{ fontWeight: 800, fontSize: 13, color: C.text }}>{dmy(g.date)} · {g.plant || "no plant folder"}</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: g.invoices ? C.muted : C.orange }}>{`${g.items.length} GR${s(g.items.length)} · ${g.invoices ? `${g.invoices} invoice${s(g.invoices)}, attached automatically` : "no invoices in this folder"}`}</div>
+                  </div>
                   <button onClick={() => onGroup(g, !allOn)} disabled={!!busy} style={link}>{allOn ? "Clear" : "Select all"}</button>
                 </div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(135px,1fr))", gap: 6, marginTop: 6 }}>
