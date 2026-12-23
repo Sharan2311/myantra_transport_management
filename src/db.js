@@ -542,6 +542,19 @@ export const DB = {
     }
     return trips;
   },
+  // Which of these DI numbers already have a trip, whatever the user's role shows him. Throws if the check fails.
+  findTripDis: async (dis) => {
+    const found = new Set();
+    for (let i = 0; i < dis.length; i += 40) {
+      const part = dis.slice(i, i + 40).filter(d => /^\d{10}$/.test(d));
+      if (part.length === 0) continue;
+      const { data, error } = await supabase.from('mye_trips').select('di_no').or(part.map(d => `di_no.ilike.*${d}*`).join(','));
+      if (error) throw new Error('Could not check which GRs already have a trip: ' + error.message);
+      const have = new Set((data||[]).flatMap(r => String(r.di_no||'').split('+').map(s => s.trim())));
+      part.forEach(d => { if (have.has(d)) found.add(d); });
+    }
+    return found;
+  },
   getTripsAll: async () => {
     const data = await fetchPaginated(() => supabase.from('mye_trips').select('*').order('date', {ascending: false}).order('id'));
     return (data||[]).map(tripFromDB);
