@@ -74,3 +74,7 @@ test("screen: folders that hold no GR at all are never shown as 'every GR has a 
   const h = view({ inbox: { pending: 0, done: 0, queued: 0, problems: [], groups: [] } });
   assert.ok(!/Every GR in Drive has a trip/.test(h)); assert.ok(/No GR files were found/.test(h));
 });
+test("screen: says that party invoices are picked automatically, only while there are GRs to add", () => {
+  assert.ok(/Tick only the GRs/.test(view({ inbox })) && /invoices are picked from Drive automatically/.test(view({ inbox })));
+  assert.ok(!/picked from Drive automatically/.test(view({ inbox: { ...inbox, pending: 0, queued: 0, groups: [] } })));
+});
