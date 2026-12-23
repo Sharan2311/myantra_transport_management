@@ -24,7 +24,7 @@ let _drFormId = null;
 let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
 import { GrInbox } from "./GrInbox.jsx";
-import { allInboxPages, findPartyInvoices, scannedDiProblem } from "./gr_inbox.js";
+import { allInboxPages, findPartyInvoices, scannedDiProblem, withTimeout, loadKnownInvoices, saveKnownInvoices } from "./gr_inbox.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
 import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr, similarPayment } from "./utr_check.js";
 import { utrUsedMessage } from "./utr_anywhere.js";
@@ -4626,7 +4626,7 @@ Rules:
   // ── Party GRs taken from Drive → fetch their invoice from the same Drive folder ──
   const [grInboxOpen, setGrInboxOpen] = useState(false);
   const grFilesRef = useRef([]);            // every file of the daily GR folders, from the last listing
-  const knownInvoicesRef = useRef(new Map()); // invoice no → {di, partyName}: no invoice is read twice
+  const knownInvoicesRef = useRef(null); // invoice no → {di, partyName}: no invoice is read twice
   const invoiceTriedRef = useRef(new Set());  // items already searched for automatically
   const [invoiceSearch, setInvoiceSearch] = useState({busy:"", missing:[], failures:[]});
   const grQueuedDis = useMemo(()=>new Set(items.map(x=>x.file?._gr?.di || normDI(x.extracted?.diNo)).filter(Boolean)), [items]);
@@ -4644,14 +4644,16 @@ Rules:
   const searchPartyInvoices = async (list) => {
     list.forEach(x=>invoiceTriedRef.current.add(x.id));
     setInvoiceSearch({busy:"Looking for the party invoices in Drive…", missing:[], failures:[]});
+    const store = (()=>{ try { return window.localStorage; } catch { return null; } })();
+    const known = knownInvoicesRef.current = knownInvoicesRef.current || loadKnownInvoices(store);
     try {
-      const r = await findPartyInvoices({ items:list, files:grFilesRef.current, known:knownInvoicesRef.current,
-        download:driveDownload, scan:scanInvoiceDI, onProgress:n=>setInvoiceSearch(p=>({...p, busy:`Reading invoices from Drive (${n})…`})) });
-      setItems(prev=>prev.map(x=>{
-        const a = r.attach.find(z=>z.itemId===x.id);
-        return a && !x.invoiceFile && x.orderType==="party"
-          ? {...x, invoiceFile:a.file, partyName:a.partyName||x.partyName, invoiceFileDiCheck:{status:"ok", msg:"Invoice found in Drive, matched by DI ✓"}} : x;
-      }));
+      const r = await findPartyInvoices({ items:list, files:grFilesRef.current, known,
+        download:f=>withTimeout(driveDownload(f), 45000, "Downloading from Drive"),
+        scan:async f=>{ const hit = await withTimeout(scanInvoiceDI(f), 60000, "Reading the invoice"); saveKnownInvoices(store, new Map([...known, [f.name.slice(0,10), hit]])); return hit; },
+        onProgress:(n,t)=>setInvoiceSearch(p=>({...p, busy:`Reading invoices from Drive (${n} of up to ${t})…`})),
+        // Shown on its DI straight away: nothing read is lost if the rest is slow or the screen is closed.
+        onAttach:a=>setItems(prev=>prev.map(x=>x.id===a.itemId && !x.invoiceFile && x.orderType==="party"
+          ? {...x, invoiceFile:a.file, partyName:a.partyName||x.partyName, invoiceFileDiCheck:{status:"ok", msg:"Invoice found in Drive, matched by DI ✓"}} : x)) });
       setInvoiceSearch({busy:"", missing:r.missing, failures:r.failures});
     } catch(e) { setInvoiceSearch({busy:"", missing:list.map(x=>x.file._gr.di), failures:[{name:"Drive", error:e.message||String(e)}]}); }
   };
@@ -6095,7 +6097,7 @@ Rules:
                             </div>
                             <div style={{flex:1}}>
                               <div style={{fontSize:10,color:C.muted,fontWeight:700,marginBottom:3}}>
-                                INVOICE {item.invoiceFile?<span style={{color:C.green}}>✓</span>:<span style={{color:C.red}}>* required — drop it with the DIs, or upload here</span>}
+                                INVOICE {item.invoiceFile?<span style={{color:C.green}}>✓</span>:(invoiceSearch.busy && item.file?._gr)?<span style={{color:C.blue}}>🔎 looking in Drive… please wait</span>:<span style={{color:C.red}}>* required — drop it with the DIs, or upload here</span>}
                               </div>
                               <label style={{display:"flex",alignItems:"center",gap:6,background:item.invoiceFile?C.green+"11":C.bg,
                                 border:`1.5px solid ${item.invoiceFile?C.green:C.border}`,borderRadius:8,
