@@ -24,7 +24,7 @@ let _drFormId = null;
 let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
 import { GrInbox } from "./GrInbox.jsx";
-import { findPartyInvoices, scannedDiProblem } from "./gr_inbox.js";
+import { allInboxPages, findPartyInvoices, scannedDiProblem } from "./gr_inbox.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
 import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr, similarPayment } from "./utr_check.js";
 import { utrUsedMessage } from "./utr_anywhere.js";
@@ -5712,7 +5712,7 @@ Rules:
             📥 Unprocessed GRs from Drive
           </button>
         : <GrInbox C={C} trips={trips} queuedDis={grQueuedDis}
-            listFiles={async()=>(await driveCall({action:"grInbox", folderId:getDriveRoot("trips", GDRIVE_ROOT_ID)})).files}
+            listFiles={listGrFiles}
             download={driveDownload} findTripDis={DB.findTripDis}
             onListed={files=>{grFilesRef.current=files;}} onAdd={addFiles} />}
       {invoiceSearch.busy && <div style={{color:C.blue,fontSize:12.5,fontWeight:700}}>🔎 {invoiceSearch.busy}</div>}
@@ -5724,7 +5724,7 @@ Rules:
             <b>Party invoice not found in Drive for DI {still.map(x=>x.file._gr.di).join(", ")}.</b> Attach it on the DI below, or save it to the Drive folder and search again.
             {invoiceSearch.failures.map((f,i)=><div key={i}>{f.name}: {f.error}</div>)}
             <button disabled={saving} onClick={async()=>{
-                try { grFilesRef.current=(await driveCall({action:"grInbox", folderId:getDriveRoot("trips", GDRIVE_ROOT_ID)})).files; }
+                try { grFilesRef.current=await listGrFiles(); }
                 catch(e) { setInvoiceSearch({busy:"", missing:[], failures:[{name:"Drive", error:e.message}]}); return; }
                 searchPartyInvoices(still);
               }} style={{display:"block",marginTop:6,background:"none",border:"1px solid #b45309",borderRadius:8,color:"#92400e",fontWeight:700,padding:"6px 12px",cursor:"pointer"}}>Search Drive again</button>
@@ -7137,6 +7137,9 @@ async function driveDownload(item) {
   const bytes = Uint8Array.from(atob(data.base64), c=>c.charCodeAt(0));
   return new File([bytes], item.name, { type });
 }
+
+// Every file of the daily GR folders inside the "Add Trip" Drive folder.
+const listGrFiles = () => allInboxPages(page => driveCall({ action:"grInbox", folderId:getDriveRoot("trips", GDRIVE_ROOT_ID), page }));
 
 // Opens a full folder-browser modal. User navigates folders, clicks a file to import.
 // multi mode (opts.multi): tick several files, or take every PDF/image in the folder, then opts.onFiles(files) gets them all.

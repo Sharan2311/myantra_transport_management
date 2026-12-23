@@ -1,7 +1,7 @@
 // netlify/functions/proxy-drive.js
 // Handles three actions:
 //   { action: "list",     folderId }
-//   { action: "grInbox",  folderId }   every file inside the "DD MM YYYY GR" folders, with its folder path
+//   { action: "grInbox",  folderId, page }   files inside the "DD MM YYYY GR" folders, with their folder path
 //   { action: "download", fileId, fileName, mimeType }
 //
 // SETUP: Set GOOGLE_SERVICE_ACCOUNT_JSON env var in Netlify dashboard.
@@ -42,33 +42,33 @@ async function listAll(drive, q, fields, orderBy) {
   return out;
 }
 
-// Files directly inside any of these folders, asked in groups so a year of date folders stays a handful of calls.
-async function childrenOf(drive, ids) {
-  const groups = [];
-  for (let i = 0; i < ids.length; i += 40) groups.push(ids.slice(i, i + 40));
-  const parts = await Promise.all(groups.map(g => listAll(drive,
-    `(${g.map(id => `'${id}' in parents`).join(" or ")}) and trashed=false`, "files(id,name,mimeType,size,parents)")));
-  return parts.flat();
+const childrenOf = (drive, id) => listAll(drive, `'${id}' in parents and trashed=false`, "files(id,name,mimeType,size)", "folder,name");
+
+// Runs fn for every item, at most `limit` at a time. The first error stops everything and is thrown.
+async function pool(items, fn, limit = 8) {
+  const out = []; let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) { const i = next++; out[i] = await fn(items[i]); }
+  }));
+  return out;
 }
 
-async function grInboxFiles(drive, rootId) {
-  const dates = (await listAll(drive, `'${rootId}' in parents and mimeType='${FOLDER}' and trashed=false`, "files(id,name,mimeType)"))
-    .filter(f => /^\s*\d{1,2}[\s\/.-]+\d{1,2}[\s\/.-]+\d{4}\s+GR\s*$/i.test(f.name));
-  const path = new Map(dates.map(f => [f.id, [f.name]]));
+// Files of the "DD MM YYYY GR" folders, `page` by page (15 date folders each) so one call stays well inside Netlify's time limit.
+// Folders are asked ONE at a time on purpose: for a folder opened through its link, Drive answered combined
+// ("a in parents or b in parents") and type-filtered queries with an EMPTY list and no error.
+const DATES_PER_PAGE = 15;
+async function grInboxFiles(drive, rootId, page = 0) {
+  const dates = (await childrenOf(drive, rootId))
+    .filter(f => f.mimeType === FOLDER && /^\s*\d{1,2}[\s\/.-]+\d{1,2}[\s\/.-]+\d{4}\s+GR\s*$/i.test(f.name));
   const files = [];
-  const take = (rows) => {
-    const folders = [];
-    for (const f of rows) {
-      const parent = (f.parents || []).find(id => path.has(id));
-      if (!parent) continue;
-      if (f.mimeType === FOLDER) { path.set(f.id, [...path.get(parent), f.name]); folders.push(f.id); }
-      else files.push({ id: f.id, name: f.name, mimeType: f.mimeType, size: f.size, path: path.get(parent) });
-    }
-    return folders;
+  const take = (rows, path) => {
+    rows.filter(f => f.mimeType !== FOLDER).forEach(f => files.push({ id: f.id, name: f.name, mimeType: f.mimeType, size: f.size, path }));
+    return rows.filter(f => f.mimeType === FOLDER).map(f => ({ id: f.id, path: [...path, f.name] }));
   };
-  const plants = take(await childrenOf(drive, dates.map(f => f.id)));
-  take(await childrenOf(drive, plants));
-  return files;
+  const part = dates.slice(page * DATES_PER_PAGE, (page + 1) * DATES_PER_PAGE);
+  const plants = (await pool(part, async d => take(await childrenOf(drive, d.id), [d.name]))).flat();
+  await pool(plants, async p => take(await childrenOf(drive, p.id), p.path));
+  return { files, folders: dates.length, pages: Math.ceil(dates.length / DATES_PER_PAGE) };
 }
 exports._test = { listAll, grInboxFiles };
 
@@ -106,7 +106,7 @@ exports.handler = async (event) => {
 
       if (body.action === "grInbox") {
         return { statusCode: 200, headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ files: await grInboxFiles(drive, folderId) }) };
+          body: JSON.stringify(await grInboxFiles(drive, folderId, Math.max(0, parseInt(body.page, 10) || 0))) };
       }
 
       const items = (await listAll(drive, `'${folderId}' in parents and trashed=false`,

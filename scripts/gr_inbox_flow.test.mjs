@@ -1,7 +1,7 @@
 // Run: node scripts/gr_inbox_flow.test.mjs — loading the inbox, finding party invoices, and the inbox screen.
 import test from "node:test"; import assert from "node:assert/strict";
 import { createRequire } from "node:module"; import { mkdirSync } from "node:fs"; import { join } from "node:path"; import { pathToFileURL } from "node:url";
-import { loadInbox, findPartyInvoices } from "../src/gr_inbox.js";
+import { loadInbox, findPartyInvoices, allInboxPages } from "../src/gr_inbox.js";
 const gr = (di, path = ["22 12 2026 GR", "line 1"]) => ({ id: "g" + di, name: `LRGR_Receipt_${di}.pdf`, path, size: "4300" });
 const inv = (no, path = ["22 12 2026 GR", "line 1"]) => ({ id: "i" + no, name: `${no}.pdf`, path, size: "200000" });
 
@@ -61,4 +61,16 @@ test("screen: nothing pending, odd files and failed downloads are all stated", (
   assert.ok(!/Every GR in Drive has a trip/.test(view({ inbox: { ...inbox, pending: 0, queued: 3, groups: [] } })));
   const h = view({ inbox: { ...inbox, problems: [{ name: "scan001.pdf", path: ["22 12 2026 GR"], reason: "Not a GR" }] }, failures: [{ name: "x.pdf", error: "timeout" }] });
   assert.ok(h.includes("scan001.pdf") && h.includes("x.pdf") && h.includes("timeout"));
+});
+test("every page of the folder listing is read; one failed page fails the whole listing", async () => {
+  const page = async (p) => ({ files: [gr("900600000" + p)], folders: 3, pages: 3 });
+  const r = await allInboxPages(page); assert.equal(r.length, 3);
+  await assert.rejects(allInboxPages(async (p) => { if (p === 2) throw new Error("timeout"); return page(p); }), /timeout/);
+});
+test("no 'DD MM YYYY GR' folder found is an ERROR, not 'nothing pending'", async () => {
+  await assert.rejects(allInboxPages(async () => ({ files: [], folders: 0, pages: 0 })), /No folder named like/);
+});
+test("screen: folders that hold no GR at all are never shown as 'every GR has a trip'", () => {
+  const h = view({ inbox: { pending: 0, done: 0, queued: 0, problems: [], groups: [] } });
+  assert.ok(!/Every GR in Drive has a trip/.test(h)); assert.ok(/No GR files were found/.test(h));
 });

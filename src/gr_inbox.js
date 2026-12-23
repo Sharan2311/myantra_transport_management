@@ -1,3 +1,4 @@
+import { runPool } from "./drive_multi.js";
 // "Unprocessed GRs from Drive": which GR files in the "DD MM YYYY GR" folders still have no trip.
 // Pure functions, unit-tested (scripts/gr_inbox.test.mjs).
 // Rules:
@@ -108,4 +109,14 @@ export async function findPartyInvoices({ items, files, known, download, scan, o
     } catch (e) { failures.push({ name: f.name, error: String(e?.message || e) }); }
   }
   return { attach, missing: [...need.keys()], failures };
+}
+
+// Every page of the folder listing (callPage(n) -> {files, folders, pages}). One failed page fails the whole listing:
+// a partial list would hide GRs.
+export async function allInboxPages(callPage) {
+  const first = await callPage(0);
+  if (!first.folders) throw new Error('No folder named like "22 12 2026 GR" was found in the Add Trip Drive folder.');
+  const rest = await runPool(Array.from({ length: first.pages - 1 }, (_, i) => i + 1), callPage, 3);
+  if (rest.failures.length) throw new Error(rest.failures[0].error);
+  return [first, ...rest.results].flatMap((r) => r.files);
 }

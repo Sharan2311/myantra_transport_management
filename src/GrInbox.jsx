@@ -24,7 +24,8 @@ export function GrInboxView({ C, inbox, error, loading, selected, onToggle, onGr
             <b style={{ color: inbox.pending ? C.orange : C.green, fontSize: 13 }}>{inbox.pending} GR{s(inbox.pending)} without a trip</b>
             {" · "}{inbox.done} already have a trip{inbox.queued > 0 && <> · {inbox.queued} already in this scan</>}
           </div>
-          {inbox.pending === 0 && inbox.queued === 0 && inbox.problems.length === 0 && <div style={{ color: C.green, fontWeight: 700, fontSize: 13 }}>✓ Every GR in Drive has a trip.</div>}
+          {inbox.pending + inbox.done + inbox.queued === 0 && <div style={{ color: C.orange, fontWeight: 700, fontSize: 13 }}>⚠ No GR files were found in the Drive folders.</div>}
+          {inbox.pending === 0 && inbox.done > 0 && inbox.queued === 0 && inbox.problems.length === 0 && <div style={{ color: C.green, fontWeight: 700, fontSize: 13 }}>✓ Every GR in Drive has a trip.</div>}
           {inbox.groups.map((g) => {
             const allOn = g.items.every((i) => selected.has(i.di));
             return (
