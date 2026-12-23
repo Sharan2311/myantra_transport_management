@@ -69,3 +69,11 @@ test("the DI the scan reads must equal the DI in the portal file name", () => {
   assert.match(scannedDiProblem("9006124589", ""), /9006124589/);
   assert.equal(scannedDiProblem("", "9006124569"), "");
 });
+test("each group counts the invoices filed beside its GRs, one per invoice number", () => {
+  const r = buildInbox([
+    f("a", "LRGR_Receipt_9006000001.pdf", ["22 12 2026 GR", "line 1"]), f("b", "LRGR_Receipt_9006000002.pdf", ["22 12 2026 GR", "line 2"]),
+    f("i1", "1109000001.pdf", ["22 12 2026 GR", "line 1"]), f("i1loose", "1109000001.pdf", ["22 12 2026 GR"]), f("i1copy", "1109000001 (1).pdf", ["22 12 2026 GR", "line 1"]),
+    f("i2", "1109000002.pdf", ["22 12 2026 GR", "line 1"]), f("i3", "1109000003.pdf", ["23 12 2026 GR", "line 1"]), { ...f("i4", "1109000004.pdf", ["22 12 2026 GR", "line 1"]), size: "0" },
+  ], {});
+  assert.deepEqual(r.groups.map(g => [g.plant, g.invoices]), [["line 1", 2], ["line 2", 0]]);
+});
