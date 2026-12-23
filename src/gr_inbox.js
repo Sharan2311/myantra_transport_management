@@ -87,27 +87,48 @@ export async function loadInbox({ listFiles, findTripDis, trips }) {
   return { files, dbDone, inbox: buildInbox(files, { tripDis: new Set([...local, ...dbDone]) }) };
 }
 
-// Party DIs taken from Drive need their invoice. Reads the invoices filed beside them until every one is found.
+export function withTimeout(promise, ms, what) {
+  let t;
+  return Promise.race([promise, new Promise((_, no) => { t = setTimeout(() => no(new Error(`${what}: no answer after ${Math.round(ms / 1000)} seconds`)), ms); })]).finally(() => clearTimeout(t));
+}
+
+// Invoices already read, kept on this device: closing the screen must not mean paying to read them again.
+const KNOWN_KEY = "mye_gr_invoice_di";
+export function loadKnownInvoices(store) {
+  try { return new Map(Object.entries(JSON.parse(store.getItem(KNOWN_KEY) || "{}")).filter(([, v]) => v && v.di)); } catch { return new Map(); }
+}
+export function saveKnownInvoices(store, known) {
+  try { store.setItem(KNOWN_KEY, JSON.stringify(Object.fromEntries([...known].slice(-1000)))); } catch { /* only a saving, never needed */ }
+}
+
+// Party DIs taken from Drive need their invoice. Reads the invoices filed beside them, a few at a time, until every one is found.
+// onAttach({itemId, file, partyName}) is called the moment an invoice is matched, never held back until the end.
 // known: Map(invoice no -> {di, partyName}), kept by the caller so no invoice is read twice.
-export async function findPartyInvoices({ items, files, known, download, scan, onProgress }) {
+export async function findPartyInvoices({ items, files, known, download, scan, onAttach, onProgress, limit = 3 }) {
   const need = new Map((items || []).filter((x) => x.status === "done" && x.orderType === "party" && !x.invoiceFile && x.file?._gr).map((x) => [x.file._gr.di, x]));
   const attach = [], failures = [];
+  // A remembered DI that belongs to no GR in Drive may be a misread: forget it and read that invoice again.
+  const grDis = new Set((files || []).map((f) => diFromGrName(f.name)).filter(Boolean));
+  const trusted = (no) => known.has(no) && (need.has(known.get(no).di) || grDis.has(known.get(no).di));
   const list = invoiceCandidates(files, [...need.values()].map((x) => x.file._gr));
   // Invoices whose DI is already known go first: they cost nothing.
-  list.sort((a, b) => (known.has(invoiceNoFromName(b.name)) ? 1 : 0) - (known.has(invoiceNoFromName(a.name)) ? 1 : 0));
-  let n = 0;
-  for (const f of list) {
-    if (need.size === 0) break;
-    const no = invoiceNoFromName(f.name);
-    if (known.has(no) && !need.has(known.get(no).di)) continue;
-    if (onProgress) onProgress(++n);
-    try {
-      const file = await download(f);
-      if (!known.has(no)) known.set(no, await scan(file));
-      const hit = known.get(no), item = need.get(hit.di);
-      if (item) { need.delete(hit.di); attach.push({ itemId: item.id, file, partyName: hit.partyName || "" }); }
-    } catch (e) { failures.push({ name: f.name, error: String(e?.message || e) }); }
-  }
+  list.sort((a, b) => (trusted(invoiceNoFromName(b.name)) ? 1 : 0) - (trusted(invoiceNoFromName(a.name)) ? 1 : 0));
+  let next = 0, n = 0;
+  const worker = async () => {
+    while (next < list.length && need.size > 0) {
+      const f = list[next++], no = invoiceNoFromName(f.name);
+      const isKnown = trusted(no);
+      if (isKnown && !need.has(known.get(no).di)) continue;
+      if (onProgress) onProgress(++n, list.length);
+      try {
+        const file = await download(f);
+        if (!isKnown) known.set(no, await scan(file));
+        const hit = known.get(no), item = need.get(hit.di);
+        if (item) { need.delete(hit.di); const a = { itemId: item.id, file, partyName: hit.partyName || "" }; attach.push(a); if (onAttach) onAttach(a); }
+      } catch (e) { failures.push({ name: f.name, error: String(e?.message || e) }); }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, list.length) }, worker));
   return { attach, missing: [...need.keys()], failures };
 }
 

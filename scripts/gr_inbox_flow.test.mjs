@@ -1,7 +1,7 @@
 // Run: node scripts/gr_inbox_flow.test.mjs — loading the inbox, finding party invoices, and the inbox screen.
 import test from "node:test"; import assert from "node:assert/strict";
 import { createRequire } from "node:module"; import { mkdirSync } from "node:fs"; import { join } from "node:path"; import { pathToFileURL } from "node:url";
-import { loadInbox, findPartyInvoices, allInboxPages } from "../src/gr_inbox.js";
+import { loadInbox, findPartyInvoices, allInboxPages, withTimeout, loadKnownInvoices, saveKnownInvoices } from "../src/gr_inbox.js";
 const gr = (di, path = ["22 12 2026 GR", "line 1"]) => ({ id: "g" + di, name: `LRGR_Receipt_${di}.pdf`, path, size: "4300" });
 const inv = (no, path = ["22 12 2026 GR", "line 1"]) => ({ id: "i" + no, name: `${no}.pdf`, path, size: "200000" });
 
@@ -18,14 +18,43 @@ test("if Drive or the database check fails, loading FAILS — it never shows a w
 const item = (id, di, o = {}) => ({ id, status: "done", orderType: "party", file: { _gr: { di, date: "2026-12-22", plant: "line 1" } }, extracted: { diNo: di }, ...o });
 const io = (map) => { const log = []; return { log, download: async (f) => ({ name: f.name }), scan: async (file) => { const no = file.name.replace(".pdf", ""); log.push(no); const v = map[no]; if (v instanceof Error) throw v; return { di: v, partyName: "P-" + v }; } }; };
 
-test("party invoices are matched by DI and reading stops once every party DI has one", async () => {
-  const x = io({ 1109000001: "9006000009", 1109000002: "9006000001", 1109000003: "9006000005" });
-  const r = await findPartyInvoices({ items: [item("a", "9006000001"), item("b", "9006000002", { orderType: "godown" })], files: [inv("1109000001"), inv("1109000002"), inv("1109000003")], known: new Map(), ...x });
+test("party invoices are matched by DI; reading stops once every party DI has one (at most 2 extra already under way)", async () => {
+  const x = io({ 1109000001: "9006000009", 1109000002: "9006000001", 1109000003: "9006000005", 1109000004: "9006000006", 1109000005: "9006000007", 1109000006: "9006000008", 1109000007: "9006000004" });
+  const r = await findPartyInvoices({ items: [item("a", "9006000001"), item("b", "9006000002", { orderType: "godown" })], files: [1, 2, 3, 4, 5, 6, 7].map((n) => inv("110900000" + n)), known: new Map(), ...x });
   assert.deepEqual(r.attach.map(a => [a.itemId, a.file.name, a.partyName]), [["a", "1109000002.pdf", "P-9006000001"]]);
-  assert.deepEqual(x.log, ["1109000001", "1109000002"]); assert.deepEqual(r.missing, []);
+  assert.ok(x.log.length <= 4, "read " + x.log.length); assert.deepEqual(r.missing, []);
+});
+test("each invoice is handed over the moment it is read — a slow or endless one cannot hold back the others", async () => {
+  const got = []; let release; const slow = new Promise((r) => { release = r; });
+  const run = findPartyInvoices({ items: [item("a", "9006000001"), item("b", "9006000002"), item("c", "9006000003")], files: [inv("1109000001"), inv("1109000002"), inv("1109000003")], known: new Map(),
+    download: async (f) => ({ name: f.name }), scan: async (f) => { if (f.name.startsWith("1109000001")) await slow; return { di: "900600000" + f.name[9], partyName: "" }; }, onAttach: (a) => got.push(a.itemId) });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(got.sort(), ["b", "c"]);
+  release(); await run; assert.deepEqual(got.sort(), ["a", "b", "c"]);
+});
+test("the same DI on two invoices read together is attached once", async () => {
+  const got = []; const x = io({ 1109000001: "9006000001", 1109000002: "9006000001" });
+  await findPartyInvoices({ items: [item("a", "9006000001"), item("z", "9006000099")], files: [inv("1109000001"), inv("1109000002")], known: new Map(), ...x, onAttach: (a) => got.push(a.file.name) });
+  assert.equal(got.length, 1);
+});
+test("a call that never answers becomes a named error", async () => {
+  await assert.rejects(withTimeout(new Promise(() => {}), 20, "Reading the invoice"), /Reading the invoice.*no answer/);
+  assert.equal(await withTimeout(Promise.resolve(5), 20, "x"), 5);
+});
+test("invoices already read are remembered after the screen is closed; broken or blocked storage is harmless", () => {
+  const box = {}; const st = { getItem: (k) => box[k] ?? null, setItem: (k, v) => { box[k] = v; } };
+  saveKnownInvoices(st, new Map([["1109000001", { di: "9006000001", partyName: "P" }]]));
+  assert.deepEqual([...loadKnownInvoices(st)], [["1109000001", { di: "9006000001", partyName: "P" }]]);
+  const bad = { getItem: () => "{oops", setItem: () => { throw new Error("full"); } };
+  assert.equal(loadKnownInvoices(bad).size, 0); saveKnownInvoices(bad, new Map([["1", { di: "2" }]])); assert.equal(loadKnownInvoices(null).size, 0);
+});
+test("a remembered DI that matches no GR in Drive is not trusted: that invoice is read again", async () => {
+  const known = new Map([["1109000001", { di: "9006000777", partyName: "" }]]); const x = io({ 1109000001: "9006000001" });
+  const r = await findPartyInvoices({ items: [item("a", "9006000001")], files: [gr("9006000001"), inv("1109000001")], known, ...x });
+  assert.deepEqual(x.log, ["1109000001"]); assert.equal(r.attach.length, 1);
 });
 test("an invoice already read is not read (paid for) again", async () => {
-  const known = new Map(); const files = [inv("1109000001"), inv("1109000002")]; const x = io({ 1109000001: "9006000009", 1109000002: "9006000001" });
+  const known = new Map(); const files = [gr("9006000001"), gr("9006000009"), inv("1109000001"), inv("1109000002")]; const x = io({ 1109000001: "9006000009", 1109000002: "9006000001" });
   await findPartyInvoices({ items: [item("a", "9006000001")], files, known, ...x });
   const y = io({}); const r = await findPartyInvoices({ items: [item("c", "9006000009")], files, known, ...y });
   assert.deepEqual(y.log, []); assert.equal(r.attach[0].itemId, "c"); assert.equal(r.attach[0].partyName, "P-9006000009");
