@@ -23,6 +23,8 @@ let _drInFlight = false;
 let _drFormId = null;
 let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
+import { GrInbox } from "./GrInbox.jsx";
+import { findPartyInvoices, scannedDiProblem } from "./gr_inbox.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
 import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr, similarPayment } from "./utr_check.js";
 import { utrUsedMessage } from "./utr_anywhere.js";
@@ -4439,6 +4441,10 @@ Rules:
       // never reaches here; it comes back as data.error above instead.
       const extracted = data;
 
+      // From "Unprocessed GRs from Drive": the portal's file name carries the DI, so a different DI is a misread.
+      const _diProblem = scannedDiProblem(file._gr?.di, normDI(extracted.diNo));
+      if(_diProblem) throw new Error(_diProblem);
+
       // Block documents that belong to a different transporter than us
       if(extracted.transporterName && !isOwnTransporter(extracted.transporterName)) {
         throw new Error(`This document is for transporter "${extracted.transporterName}", not ${RC.companyName}. Upload rejected — please check you selected the right file.`);
@@ -4616,6 +4622,45 @@ Rules:
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, scanningNow]);
+
+  // ── Party GRs taken from Drive → fetch their invoice from the same Drive folder ──
+  const [grInboxOpen, setGrInboxOpen] = useState(false);
+  const grFilesRef = useRef([]);            // every file of the daily GR folders, from the last listing
+  const knownInvoicesRef = useRef(new Map()); // invoice no → {di, partyName}: no invoice is read twice
+  const invoiceTriedRef = useRef(new Set());  // items already searched for automatically
+  const [invoiceSearch, setInvoiceSearch] = useState({busy:"", missing:[], failures:[]});
+  const grQueuedDis = useMemo(()=>new Set(items.map(x=>x.file?._gr?.di || normDI(x.extracted?.diNo)).filter(Boolean)), [items]);
+  const needDriveInvoice = doneItems.filter(x=>x.orderType==="party" && !x.invoiceFile && x.file?._gr);
+  const scanInvoiceDI = async (file) => {
+    const base64 = await fileToBase64(file);
+    const resp = await fetch("/.netlify/functions/scan-di", { method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({ base64, anthropicKey:RC.anthropicKey, mediaType:"application/pdf", promptType:"di", docType:"invoice", expectedTransporter:RC.companyName }) });
+    const data = await resp.json();
+    if(!resp.ok || data.error) throw new Error(data.error||`Server returned ${resp.status}`);
+    if(data._transporterMismatch) throw new Error(data._transporterMismatchMsg || "This invoice belongs to a different transporter");
+    logScan("di_scan", true, data._costInr||0);
+    return { di:normDI(data.diNo), partyName:data.partyName||"" };
+  };
+  const searchPartyInvoices = async (list) => {
+    list.forEach(x=>invoiceTriedRef.current.add(x.id));
+    setInvoiceSearch({busy:"Looking for the party invoices in Drive…", missing:[], failures:[]});
+    try {
+      const r = await findPartyInvoices({ items:list, files:grFilesRef.current, known:knownInvoicesRef.current,
+        download:driveDownload, scan:scanInvoiceDI, onProgress:n=>setInvoiceSearch(p=>({...p, busy:`Reading invoices from Drive (${n})…`})) });
+      setItems(prev=>prev.map(x=>{
+        const a = r.attach.find(z=>z.itemId===x.id);
+        return a && !x.invoiceFile && x.orderType==="party"
+          ? {...x, invoiceFile:a.file, partyName:a.partyName||x.partyName, invoiceFileDiCheck:{status:"ok", msg:"Invoice found in Drive, matched by DI ✓"}} : x;
+      }));
+      setInvoiceSearch({busy:"", missing:r.missing, failures:r.failures});
+    } catch(e) { setInvoiceSearch({busy:"", missing:list.map(x=>x.file._gr.di), failures:[{name:"Drive", error:e.message||String(e)}]}); }
+  };
+  useEffect(() => {
+    if(scanningNow || saving || invoiceSearch.busy) return;
+    const fresh = needDriveInvoice.filter(x=>!invoiceTriedRef.current.has(x.id));
+    if(fresh.length) searchPartyInvoices(fresh);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items, scanningNow, saving, invoiceSearch.busy]);
 
   useEffect(() => {
     if(scanningNow || items.length===0 || groupsBuilt) return;
@@ -5659,6 +5704,33 @@ Rules:
           style={{display:"none"}}
           onChange={e=>{if(e.target.files?.length)addFiles(e.target.files);e.target.value="";}} />
       </div>
+
+      {/* GRs in the daily Drive folders that have no trip yet */}
+      {!grInboxOpen
+        ? <button onClick={()=>setGrInboxOpen(true)} disabled={saving}
+            style={{background:C.teal,border:"none",borderRadius:12,color:"#fff",fontWeight:800,fontSize:14,padding:"13px",cursor:"pointer"}}>
+            📥 Unprocessed GRs from Drive
+          </button>
+        : <GrInbox C={C} trips={trips} queuedDis={grQueuedDis}
+            listFiles={async()=>(await driveCall({action:"grInbox", folderId:getDriveRoot("trips", GDRIVE_ROOT_ID)})).files}
+            download={driveDownload} findTripDis={DB.findTripDis}
+            onListed={files=>{grFilesRef.current=files;}} onAdd={addFiles} />}
+      {invoiceSearch.busy && <div style={{color:C.blue,fontSize:12.5,fontWeight:700}}>🔎 {invoiceSearch.busy}</div>}
+      {!invoiceSearch.busy && !scanningNow && (()=>{
+        const still = needDriveInvoice.filter(x=>invoiceTriedRef.current.has(x.id));
+        if(still.length===0) return null;
+        return (
+          <div style={{background:"#fef3c7",border:"1px solid #f59e0b",borderRadius:10,padding:"10px 14px",fontSize:12,color:"#92400e"}}>
+            <b>Party invoice not found in Drive for DI {still.map(x=>x.file._gr.di).join(", ")}.</b> Attach it on the DI below, or save it to the Drive folder and search again.
+            {invoiceSearch.failures.map((f,i)=><div key={i}>{f.name}: {f.error}</div>)}
+            <button disabled={saving} onClick={async()=>{
+                try { grFilesRef.current=(await driveCall({action:"grInbox", folderId:getDriveRoot("trips", GDRIVE_ROOT_ID)})).files; }
+                catch(e) { setInvoiceSearch({busy:"", missing:[], failures:[{name:"Drive", error:e.message}]}); return; }
+                searchPartyInvoices(still);
+              }} style={{display:"block",marginTop:6,background:"none",border:"1px solid #b45309",borderRadius:8,color:"#92400e",fontWeight:700,padding:"6px 12px",cursor:"pointer"}}>Search Drive again</button>
+          </div>
+        );
+      })()}
 
       {/* Scanning progress */}
       {scanningCount>0&&(
@@ -7052,6 +7124,20 @@ function MergeDISheet({ conflict, onMerge, onSeparate, onCancel, isOwner=false }
 // Root folder ID — your M Yantra Drive folder
 const GDRIVE_ROOT_ID = "1xa6W-u-Q91u5QDS_AFPhrXzmwdjc2QEf";
 
+// Calls the Drive function; any failure is thrown with its message.
+async function driveCall(body) {
+  const res = await fetch("/.netlify/functions/proxy-drive", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+  const data = await res.json();
+  if(!res.ok || data.error) throw new Error(data.error || `Drive answered ${res.status}`);
+  return data;
+}
+async function driveDownload(item) {
+  const type = item.mimeType || "application/octet-stream";
+  const data = await driveCall({ action:"download", fileId:item.id, fileName:item.name, mimeType:item.mimeType });
+  const bytes = Uint8Array.from(atob(data.base64), c=>c.charCodeAt(0));
+  return new File([bytes], item.name, { type });
+}
+
 // Opens a full folder-browser modal. User navigates folders, clicks a file to import.
 // multi mode (opts.multi): tick several files, or take every PDF/image in the folder, then opts.onFiles(files) gets them all.
 function openGoogleDrivePicker(onFile, driveKey, opts={}) {
@@ -7104,20 +7190,7 @@ function openGoogleDrivePicker(onFile, driveKey, opts={}) {
     const selected = new Map();          // multi mode: file id -> item (kept while you move between folders)
     let currentItems = [];
     let importing = false;
-    const downloadItem = async (item) => {
-      const res = await fetch("/.netlify/functions/proxy-drive", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "download", fileId: item.id, fileName: item.name, mimeType: item.mimeType }),
-      });
-      const data = await res.json();
-      if(data.error) throw new Error(data.error);
-      const byteStr = atob(data.base64);
-      const ab = new ArrayBuffer(byteStr.length);
-      const ia = new Uint8Array(ab);
-      for(let i=0;i<byteStr.length;i++) ia[i]=byteStr.charCodeAt(i);
-      return new File([new Blob([ab], {type: item.mimeType||"application/octet-stream"})], item.name, {type: item.mimeType||"application/octet-stream"});
-    };
+    const downloadItem = driveDownload;
     const refreshMulti = () => {
       if(!multi) return;
       importBtn.textContent = `Import ${selected.size} file${selected.size===1?"":"s"}`;
