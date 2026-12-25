@@ -39,4 +39,10 @@ await t("no host mounted: confirmation is not blocked either", async () => {
   __setTripChoiceHost(null);
   assert.deepEqual(await resolveTripChoice(req, async () => [c("A"), c("B")]), {});
 });
+await t("a murum fill is never asked which cement trip it is for (and the lookup is not even made)", async () => {
+  let asked = 0, looked = 0;
+  __setTripChoiceHost(({ resolve }) => { asked++; resolve("A"); });
+  const r = await resolveTripChoice({ ...req, material: "murum" }, async () => { looked++; return [c("A"), c("B")]; });
+  assert.deepEqual(r, {}); assert.equal(asked, 0); assert.equal(looked, 0);
+});
 console.log(`\n${n} passed`);

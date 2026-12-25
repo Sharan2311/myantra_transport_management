@@ -31,9 +31,15 @@ export function openBlock(requests, truckNo) {
 
 // The reason a new request cannot be made for this vehicle, if any: a confirmed request first, then an open one.
 // -> { kind: "confirmed" | "open", indentNo, message } | null
-export function createBlock(requests, truckNo) {
-  const c = confirmedBlock(requests, truckNo);
-  if (c) return { kind: "confirmed", ...c };
-  const o = openBlock(requests, truckNo);
+// material: "murum" or "" (cement). The two never block each other. A murum fill is never "waiting for an LR", so a
+// confirmed murum fill blocks nothing; only an open murum request blocks another open one for the same vehicle.
+export function createBlock(requests, truckNo, material = "") {
+  const murum = String(material || "").trim().toLowerCase() === "murum";
+  const same = (requests || []).filter((r) => !!r && (String(r.material || "").trim().toLowerCase() === "murum") === murum);
+  if (!murum) {
+    const c = confirmedBlock(same, truckNo);
+    if (c) return { kind: "confirmed", ...c };
+  }
+  const o = openBlock(same, truckNo);
   return o ? { kind: "open", ...o } : null;
 }

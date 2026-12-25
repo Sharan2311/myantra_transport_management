@@ -1,3 +1,4 @@
+import { isMurumDiesel } from "./diesel_material.js";
 // Duplicate diesel requests: pure, read-only detection. The UI deletes; this only explains.
 //
 // Rule (owner): a pending (open) or confirmed request with the same vehicle, same date and same amount as an
@@ -21,7 +22,7 @@ const money = n => "₹" + (+n || 0).toLocaleString("en-IN");
 
 export function findDieselDuplicates(requests, trips) {
   const out = { deletable: [], blocked: [], review: [] };
-  const reqs = Array.isArray(requests) ? requests : [];
+  const reqs = (Array.isArray(requests) ? requests : []).filter(r => !isMurumDiesel(r));
   const tripList = Array.isArray(trips) ? trips : [];
 
   const keepByKey = new Map();

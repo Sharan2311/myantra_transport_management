@@ -73,4 +73,12 @@ await t("full tank: pending shows FULL TANK (not ₹0) and no total; once confir
   assert.ok(done.includes("₹4,200") && done.includes("(FULL TANK)") && !done.includes("amount pending"));
   assert.ok(!render(base).includes("FULL TANK"));   // a normal request is unchanged
 });
+await t("murum fill: shows a Murum badge, and never the cement 'not attached to any LR' warning", () => {
+  const m = render({ ...base, status: "confirmed", lrNo: "", tripId: null, material: "murum", confirmedAmount: 5000 });
+  assert.ok(m.includes("Murum"), "badge");
+  assert.ok(!m.includes("not attached to any LR"), "no cement warning");
+  const c = render({ ...base, status: "confirmed", lrNo: "", tripId: null, confirmedAmount: 5000 });
+  assert.ok(c.includes("not attached to any LR"), "cement unchanged");
+  assert.ok(!c.includes("Murum"));
+});
 console.log(`\n${n} passed`);
