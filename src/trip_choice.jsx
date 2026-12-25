@@ -1,3 +1,4 @@
+import { isMurumDiesel } from "./diesel_material.js";
 import React, { useState, useEffect } from "react";
 import { DieselTripPicker } from "./DieselTripPicker.jsx";
 
@@ -8,6 +9,7 @@ let host = null;
 export const __setTripChoiceHost = (fn) => { host = fn; };
 
 export async function resolveTripChoice(req, getCandidates) {
+  if (isMurumDiesel(req)) return {};   // a murum fill goes to the owner's murum trips, never to a cement trip
   let candidates;
   try { candidates = await getCandidates(req.truckNo); }
   catch (e) { console.warn("trip candidates unavailable — confirming without a trip choice:", e?.message || e); return {}; }

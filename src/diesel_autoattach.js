@@ -1,3 +1,4 @@
+import { isMurumDiesel } from "./diesel_material.js";
 // Attach a just-confirmed diesel request to the same vehicle's latest trip that has no diesel and no payment.
 // Pure functions — no React, no database. Tested in scripts/diesel_autoattach.test.mjs
 
@@ -14,7 +15,7 @@ export function parseNowTs(s) {
 
 // A request the check may act on: confirmed, on no LR, not loan-added, not opted out by a detach, confirmed in the last 24h.
 export function isFreshConfirmed(r, now = Date.now(), windowMs = AUTO_ATTACH_WINDOW_MS) {
-  if (!r || r.status !== "confirmed" || r.loanAdded || r.tripId || r.lrNo || r.noAutoAttach) return false;
+  if (!r || isMurumDiesel(r) || r.status !== "confirmed" || r.loanAdded || r.tripId || r.lrNo || r.noAutoAttach) return false;
   const at = parseNowTs(r.confirmedAt);
   if (at == null) return false;                       // no readable confirm time: never guess
   const age = now - at;
@@ -36,7 +37,7 @@ export function eligibleTrips(req, trips, driverPays, paymentRequests) {
   const paid = new Set((driverPays || []).filter(p => (+p.amount || 0) !== 0).map(p => p.tripId));
   const doneReqTrips = new Set((paymentRequests || []).filter(p => String(p.status || "").toLowerCase() === "done").map(p => p.tripId));
   const truck = normTruck(req.truckNo);
-  if (!truck) return [];
+  if (!truck || isMurumDiesel(req)) return [];
   return (trips || []).filter(t =>
     normTruck(t.truckNo || t.truck) === truck && (t.type || "outbound") === "outbound" &&
     !hasDiesel(t) && !t.driverSettled && !paid.has(t.id) && !hasPayment(t, doneReqTrips)).sort(byNewest);
@@ -75,7 +76,7 @@ export function offerableTrips(req, { trips, driverPays, paymentRequests }) {
 //   skip   — not a plain confirmed, unattached request
 // A trip whose net would go negative with diesel, and that has no employee to debit, is not offered.
 export function decideAttach(req, { trips, driverPays, paymentRequests }) {
-  if (!req || req.status !== "confirmed" || req.loanAdded || req.tripId || req.lrNo || req.noAutoAttach) return { action: "skip", candidates: [] };
+  if (!req || isMurumDiesel(req) || req.status !== "confirmed" || req.loanAdded || req.tripId || req.lrNo || req.noAutoAttach) return { action: "skip", candidates: [] };
   const { candidates, blocked } = offerableTrips(req, { trips, driverPays, paymentRequests });
   if (req.chosenTripId) {
     const c = candidates.find(t => t.id === req.chosenTripId);

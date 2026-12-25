@@ -13,6 +13,7 @@ import { createBlock } from "./diesel_create_guard.js";
 import { validateCreate, createDieselPart, FULL_TANK_LABEL, confirmError, fullTankPending } from "./diesel_full_tank.js";
 import { C, fmt } from "./theme.js";
 import { pumpOwedAmount } from "./diesel_owed.js";
+import { isMurumDiesel, cementOnly } from "./diesel_material.js";
 import { parsePumpSlipEntries } from "./pump_slip_parse.js";
 import { visiblePartyTrips } from "./party_trips.js";
 import { applyRequestToLoan, canAddToLoan, unattachedConfirmed, canCloseNoLoan, closeWithoutLoan } from "./diesel_loan.js";
@@ -49,6 +50,7 @@ import { normDI, partyGrFile, partyDocsMissing, matchInvoices, routeDroppedDocs 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { DB } from "./db.js";
 import HuskMod from "./Husk.jsx";
+import MurumMod from "./Murum.jsx";
 import VolumeReport from "./VolumeReport.jsx";
 import { DieselReqCard, DieselOwnerTools, DieselPinReveal } from "./DieselReqCard.jsx";
 import { featureEnabled } from "./feature_gate.js";
@@ -661,6 +663,8 @@ const FEATURE_CATALOG = [
   {key:"husk_manager",      label:"Husk Manager",                  cat:"Platform",            plans:["enterprise"]},
   // Volume & Turnover report: switched on per client by a client_features row only (no plan includes it)
   {key:"volume_report",     label:"Volume & Turnover Report",      cat:"Reports & Compliance",plans:[]},
+  // Murum supply module: switched on per client by a client_features row only (no plan includes it)
+  {key:"murum",             label:"Murum Supply",                  cat:"Platform",            plans:[]},
 ];
 
 // Plan → set of enabled feature keys
@@ -683,7 +687,7 @@ function computeEffectiveFeatures(plan, overrides={}, rcFeatures={}) {
 
 // ─── ROLES ────────────────────────────────────────────────────────────────────
 const ROLES = {
-  owner:         {label:"Owner",               color:C.accent,  perms:["trips","inbound","gypsum","billing","settlement","vehicles","employees","payments","reports","reminders","diesel","tafal","admin","driverPay","party_portal","unbilled_oversight","tasks","husk_entry","husk_view","husk_manage","husk_profit","recovery","tonnage"]},
+  owner:         {label:"Owner",               color:C.accent,  perms:["trips","inbound","gypsum","billing","settlement","vehicles","employees","payments","reports","reminders","diesel","tafal","admin","driverPay","party_portal","unbilled_oversight","tasks","husk_entry","husk_view","husk_manage","husk_profit","murum_view","murum_manage","recovery","tonnage"]},
   manager:       {label:"Manager",             color:C.blue,    perms:["trips","inbound","gypsum","billing","settlement","vehicles","employees","payments","reports","reminders","diesel","tafal","driverPay","party_portal","unbilled_oversight","tasks"]},
   fleet_manager: {label:"Cement Fleet Manager",color:C.teal,    perms:["cement_trips","billing","diesel","driverPay_view"]},
   fleet_mgr_nd:  {label:"Fleet Mgr (No Diesel Req)",color:"#0891b2", perms:["cement_trips","billing","diesel_view","driverPay_view"]},
@@ -1445,6 +1449,7 @@ function BottomNav({tab, setTab, user, trips, driverPays, vehicles, dieselReques
     const twoDaysAgoNav = (() => { const d=new Date(); d.setDate(d.getDate()-2); return d.toISOString().slice(0,10); })();
     return (dieselRequests||[]).filter(r=>{
       if(r.status==="attached"||r.status==="done") return false;
+      if(isMurumDiesel(r) && r.status==="confirmed") return false; // a confirmed murum fill never waits for an LR
       if(r.status!=="open"&&r.status!=="confirmed") return false;
       const m=(r.createdAt||"").match(/(\d{2})\/(\d{2})\/(\d{2})/);
       const rd = m?`20${m[3]}-${m[2]}-${m[1]}`:(r.date||"");
@@ -1484,6 +1489,7 @@ const MORE_TABS = [
   {id:"tasks",        icon:"✅",label:"Tasks",          perm:"tasks",        group:"ops",     feat:"task_management"},
   {id:"party_portal", icon:"📋",label:"Party Portal",   perm:"party_portal", group:"ops",     feat:"party_billing"},
   {id:"husk",        icon:"🌾",label:"Husk",           perm:"husk_view",    group:"ops"},
+  {id:"murum",       icon:"⛏️",label:"Murum",          perm:"murum_view",   group:"ops",     feat:"murum"},
   {id:"driverPay", icon:"🏧",label:"Driver Pay",     perm:"driverPay",    group:"money",   feat:"driver_pay"},
   {id:"settlement",icon:"💵",label:"Settlement",     perm:"settlement",   group:"money",   feat:"driver_pay"},
   {id:"tafal",     icon:"🤝",label:"TAFAL",          perm:"tafal",        group:"money",   feat:"tafal"},
@@ -2468,6 +2474,9 @@ function AppMain() {
   const [pumps,       setPumps,       rPu,reloadPumps]       = useDB(DB.getPumps,       [],             300, tableEnabled("pumps"));
   const [indents,        setIndents,        rI,  reloadIndents]       = useDB(DB.getIndents,       [],  300, tableEnabled("indents"));
   const [dieselRequests, setDieselRequests, rDR, reloadDieselRequests] = useDB(DB.getDieselRequests, [], 300, tableEnabled("dieselRequests"));
+  // Murum fills stay in the full list (the pump is owed for them, and they are confirmed on the Diesel screen) but every trip,
+  // loan and auto-attach screen gets this cement-only list: a murum fill is charged to the owner in the Murum module instead.
+  const cementDiesel = React.useMemo(() => cementOnly(dieselRequests), [dieselRequests]);
   const [tasks, setTasks, rTasks, reloadTasks] = useDB(DB.getTasks, [], 300, tableEnabled("tasks"));
 
   // ── Phase 3 (650ms) — 6 connections ──────────────────────────────────────────
@@ -2785,7 +2794,7 @@ function AppMain() {
     pumps, setPumps:dbSetPumps,
     indents, setIndents:dbSetIndents,
     pumpPayments, setPumpPayments:dbSetPumpPayments,
-    dieselRequests, setDieselRequests:dbSetDieselRequests, dieselRequestsReady: rDR,
+    dieselRequests: cementDiesel, allDieselRequests: dieselRequests, setDieselRequests:dbSetDieselRequests, dieselRequestsReady: rDR,
     settings:settings||{tafalPerTrip:300}, setSettings:dbSetSettings,
     driverPays, setDriverPays:dbSetDriverPays, addSavedDriverPays, reloadDriverPays,
     expenses, setExpenses:dbSetExpenses,
@@ -2931,7 +2940,7 @@ function AppMain() {
     const toClear    = []; // request now has an LR, or no longer exists — just remove the item
     const toEscalate = []; // 7+ days, still no LR, has an assignable employee — convert to loan
     open.forEach(ai => {
-      const req = (dieselRequests||[]).find(r => String(r.indentNo)===ai.dieselIndentNo);
+      const req = (cementDiesel||[]).find(r => String(r.indentNo)===ai.dieselIndentNo);
       if(!req || req.lrNo || req.loanAdded) { toClear.push(ai); return; }
       const created = new Date(ai.createdAt);
       if(isNaN(created) || created > sevenDaysAgo) return; // not due yet
@@ -3021,7 +3030,7 @@ function AppMain() {
   const autoAttachTried = React.useRef(new Set());
   useEffect(() => {
     if(!user || !isOwnerOrManager(user) || !(rT && rDR && rDP && rPR)) return;
-    for(const r of (dieselRequests||[])) {
+    for(const r of (cementDiesel||[])) {
       if(autoAttachTried.current.has(r.id) || !(r.chosenTripId || isFreshConfirmed(r))) continue;
       const d = decideAttach(r, {trips, driverPays, paymentRequests});
       if(d.action !== "attach") continue;
@@ -3217,6 +3226,7 @@ function AppMain() {
         <ErrorBoundary>
         {tab==="dashboard"  && user?.role!=="pump_operator" && user?.role!=="pump_uploader" && !isPureSelfWalletRole(user?.role) && !isParty && !isHuskOnly && <Dashboard {...sp} setTab={setTab} />}
         {tab==="husk"       && can(user,"husk_view")  && <HuskMod user={user} log={log} ui={{C,Btn,Field,Sheet,KPI,PillBar,fmt,today,uid,nowTs,can:p=>can(user,p),Scan:canFeature("payment_scan")?ScanPaymentBtn:null}} />}
+        {tab==="murum"      && can(user,"murum_view") && canFeature("murum") && <MurumMod user={user} log={log} ui={{C,Btn,Field,Sheet,KPI,PillBar,fmt,today,uid,nowTs,can:p=>can(user,p),Scan:canFeature("payment_scan")?ScanPaymentBtn:null}} />}
         {tab==="trips"      && can(user,"trips")      && <Trips      {...sp} tripType="outbound" />}
         {tab==="inbound"    && can(user,"inbound")    && <Trips      {...sp} tripType="inbound" />}
         {tab==="billing"    && can(user,"billing")    && <Billing    {...sp} />}
@@ -3225,8 +3235,8 @@ function AppMain() {
         {tab==="recovery"   && can(user,"recovery")   && <RecoveryMod {...sp} user={user} />}
         {tab==="tonnage"    && can(user,"tonnage")    && <TonnageMod {...sp} user={user} />}
         {tab==="drivefolders" && can(user,"admin")    && <DriveFoldersMod settings={settings} setSettings={dbSetSettings} user={user} log={log} />}
-        {tab==="diesel"     && can(user,"diesel")     && <DieselMod  {...sp} viewOnly={!canEdit(user,"diesel")} />}
-        {tab==="pump_portal"&& can(user,"pump_portal")&& <PumpPortal {...sp} />}
+        {tab==="diesel"     && can(user,"diesel")     && <DieselMod  {...sp} dieselRequests={dieselRequests} viewOnly={!canEdit(user,"diesel")} />}
+        {tab==="pump_portal"&& can(user,"pump_portal")&& <PumpPortal {...sp} dieselRequests={dieselRequests} />}
         {tab==="party_portal"&&can(user,"party_portal")&&<PartyPortal {...sp} users={users} />}
         {tab==="gypsum"      && can(user,"gypsum")      && <GypsumTrips {...sp} />}
         {tab==="tasks"       && can(user,"tasks")       && <TasksMod    {...sp} />}
@@ -18442,6 +18452,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
   useEffect(()=>{ if(dieselRequestsReady && drReadyMs.current==null) drReadyMs.current = Date.now()-drOpenAt.current; },[dieselRequestsReady]);
   const [drAmount,       setDrAmount]       = useState("");
   const [drDieselAmt,    setDrDieselAmt]    = useState(""); // diesel component
+  const [drMaterial,    setDrMaterial]    = useState(""); // "" = cement, "murum"
   const [drFullTank,    setDrFullTank]    = useState(false); // full tank: no amount now, entered when confirmed
   const [drCashAmt,      setDrCashAmt]      = useState(""); // cash component
   const [drPumpId,       setDrPumpId]       = useState("");
@@ -20317,13 +20328,13 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
           { const _ve = validateCreate({ truck: drTruckNo, mode: _mode, diesel: drDieselAmt, cash: drCashAmt, pumpId: drPumpId }); if (_ve) { _stop(_ve); return; } }
           // A confirmed request (diesel already issued, no LR yet) blocks a new one for this vehicle.
           // One vehicle, one request at a time: a confirmed request, or an open one, blocks a new request.
-          const _blk = createBlock(dieselRequests, drTruckNo);
+          const _blk = createBlock(dieselRequests, drTruckNo, drMaterial);
           if (_blk) { _stop(_blk.kind==="confirmed" ? `Blocked: confirmed Indent #${_blk.indentNo} exists for ${drTruckNo.trim().toUpperCase()}` : `Blocked: open Indent #${_blk.indentNo} exists for ${drTruckNo.trim().toUpperCase()}`, `${_blk.message}\n\n(Existing ${_blk.kind} request: Indent #${_blk.indentNo} · ${drTruckNo.trim().toUpperCase()})`); return; }
           if (_drInFlight) { _dg.blocked("Second tap while the first save was still running"); return; }            // second click while the first is still saving
           _drInFlight = true; setDrBusy(true);
           try {
           const pin = genUniquePinForTruck(drTruckNo);
-          const _sig = [drTruckNo.trim().toUpperCase(), dieselComp, cashComp, drPumpId, drFullTank ? "FT" : ""].join("|");
+          const _sig = [drTruckNo.trim().toUpperCase(), dieselComp, cashComp, drPumpId, drFullTank ? "FT" : "", drMaterial].join("|");
           if (!_drFormId || _drFormSig !== _sig) { _drFormId = uid(); _drFormSig = _sig; }   // edited form = new form
           const formId = _drFormId;
           const buildRecord = (indentNo) => ({
@@ -20334,6 +20345,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
             dieselAmount: dieselComp,
             cashAmount:   cashComp,
             ...(drFullTank ? { fullTank: true } : {}),
+            ...(drMaterial==="murum" ? { material: "murum" } : {}),
             date:today(), pin, status:"open",
             requestedBy: user.username,
             createdBy:user.username, createdAt:nowTs(),
@@ -20364,7 +20376,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
           }
           log("DIESEL REQUEST",`Indent #${req.indentNo} · ${req.truckNo} · ${drFullTank ? "FULL TANK" : "₹"+req.amount} (⛽${drFullTank ? "full" : "₹"+dieselComp} 💵₹${cashComp})`);
           setDrPinDisplay(pin); setDrLastIndentNo(req.indentNo); setDrLastReq(req);
-          setDrTruckNo(""); setDrAmount(""); setDrDieselAmt(""); setDrCashAmt(""); setDrPumpId(""); setDrFullTank(false);
+          setDrTruckNo(""); setDrAmount(""); setDrDieselAmt(""); setDrCashAmt(""); setDrPumpId(""); setDrFullTank(false); setDrMaterial("");
           } catch(_e) { _dg.failed("Error in the app: "+(_e&&_e.message||_e)); throw _e; }
           finally { _drInFlight = false; setDrBusy(false); }
         };
@@ -20395,6 +20407,16 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
               <div style={{background:C.card,borderRadius:12,padding:"14px 16px",
                 display:"flex",flexDirection:"column",gap:10}}>
                 <div style={{color:C.teal,fontWeight:700,fontSize:13}}>+ New Diesel Request</div>
+                {/* Material: murum fills are charged to the vehicle owner in the Murum module and never attach to a cement trip */}
+                {canFeature("murum") && (
+                  <div style={{display:"flex",gap:8}} data-testid="diesel-material">
+                    {[["","🏗️ Cement"],["murum","⛏️ Murum"]].map(([v,l])=>(
+                      <button key={v||"cement"} type="button" onClick={()=>setDrMaterial(v)}
+                        style={{flex:1,padding:"9px 6px",borderRadius:10,fontWeight:800,fontSize:13,cursor:"pointer",
+                          border:`2px solid ${drMaterial===v?C.teal:C.border}`,background:drMaterial===v?C.teal+"22":"transparent",color:drMaterial===v?C.teal:C.muted}}>{l}</button>
+                    ))}
+                  </div>
+                )}
                 {/* Truck — search-as-you-type with suggestions */}
                 <TruckSearch
                   value={drTruckNo}
@@ -20538,7 +20560,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                   // the real sequence. This flag comes from useDB's own ready signal
                   // (same one already used elsewhere in this file for an identical race).
                   // A confirmed request for this vehicle blocks a new one — shown up front so no click is wasted.
-                  const _blocked = _truck ? createBlock(dieselRequests, drTruckNo) : null;
+                  const _blocked = _truck ? createBlock(dieselRequests, drTruckNo, drMaterial) : null;
                   const _ready   = _truck && _diesel && _cash && _pump && dieselRequestsReady && !_blocked;
                   const checks = [
                     {ok:_truck,  msg:"Truck number (min 6 chars)"},
