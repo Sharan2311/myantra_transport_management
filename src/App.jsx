@@ -25,8 +25,8 @@ let _drFormId = null;
 let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
 import { GrInbox } from "./GrInbox.jsx";
-import { splitBooked, newlyBooked, shortLineBooked, debitNoInText, answerWithin } from "./debit_booked.js";
-import { BookedDebits } from "./BookedDebits.jsx";
+import { splitBooked, newlyBooked, shortLineBooked, debitNoInText, answerWithin, sameAmountByHand, unresolvedSame } from "./debit_booked.js";
+import { BookedDebits, PossiblySame } from "./BookedDebits.jsx";
 import { allInboxPages, findPartyInvoices, scannedDiProblem, withTimeout, loadKnownInvoices, saveKnownInvoices } from "./gr_inbox.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
 import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr, similarPayment } from "./utr_check.js";
@@ -26826,6 +26826,11 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
         setApplyNote(`${found.map(x=>x.line.invoiceNo).join(", ")} ${found.length===1?"is":"are"} already in the app. Nothing was saved yet. See the green box, then tap Apply again.`);
         return;
       }
+      const same = unresolvedSame(lines, [{vehicles, actionItems}, fresh]);
+      if(same.length>0) {
+        setApplyNote(`${same.map(x=>x.invoiceNo).join(", ")}: a shortage of the same amount is already on a vehicle. Nothing was saved. Choose Skip, or confirm that it is a different one.`);
+        return;
+      }
       applyPaymentScan([{vehicles, actionItems}, fresh]);
     } catch(e) {
       setApplyNote(`Could not check whether these debits are already on a vehicle (${e?.message||e}). Nothing was saved. Try again.`);
@@ -28366,7 +28371,7 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
                                     invoices:(prev.invoices||[]).map(inv=>{
                                       if(inv.invoiceNo!==d.invoiceNo) return inv;
                                       const nextTag = tag===val?undefined:val;
-                                      return {...inv, _tag:nextTag, _lrNo:"", _truckNo:"", _sdpt:"",
+                                      return {...inv, _tag:nextTag, _lrNo:"", _truckNo:"", _sdpt:"", _notSame:false,
                                         // Keep the AI-extracted description as the starting remark for
                                         // expense-line entries instead of wiping it on every tag change.
                                         _remark: isExpLine ? (inv._remark||"") : "",
@@ -28430,6 +28435,9 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
                                       const vtripsForLR = d._truckNo ? (trips||[]).filter(t=>t.truckNo===d._truckNo&&t.lrNo).slice(0,50) : [];
                                       return (
                                         <div style={{display:"flex",flexDirection:"column",gap:6}}>
+                                          <PossiblySame C={C} fmt={fmtINR} list={sameAmountByHand(d, debitCtxs)} checked={d._notSame}
+                                            onChange={v=>setScanResult(prev=>prev&&({...prev,
+                                              invoices:(prev.invoices||[]).map(inv=>inv.invoiceNo===d.invoiceNo?{...inv,_notSame:v}:inv)}))}/>
                                           <select value={d._truckNo||""} onChange={e=>setScanResult(prev=>prev&&({...prev,
                                             invoices:(prev.invoices||[]).map(inv=>inv.invoiceNo===d.invoiceNo?{...inv,_truckNo:e.target.value,_lrNo:""}:inv)}))}
                                             style={{width:"100%",background:C.bg,border:`1.5px solid ${d._truckNo?C.orange:C.border}`,
@@ -28511,7 +28519,8 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
                             const confirmedShortCount   = debitInvs.filter(d=>d._tag==="shortage").length;
                             const confirmedInvCount     = debitInvs.filter(d=>d._tag==="invoice"&&d._matchInv).length;
                             const pendingDecision       = debitInvs.filter(d=>!d._tag || (d._tag==="debit"&&!d._category)).length;
-                            const canApplyNow = !dupUtr && (creditInvs.length>0||confirmedDebitCount>0||confirmedShortCount>0||confirmedInvCount>0);
+                            const waitingSame = unresolvedSame(debitInvs, debitCtxs).length;
+                            const canApplyNow = !dupUtr && waitingSame===0 && (creditInvs.length>0||confirmedDebitCount>0||confirmedShortCount>0||confirmedInvCount>0);
                             const applyLabel = dupUtr ? "Already Saved"
                               : `✓ Apply${(creditInvs.length+confirmedInvCount)>0?" — Mark "+(creditInvs.length+confirmedInvCount)+" Invoice"+((creditInvs.length+confirmedInvCount)>1?"s":"")+" Paid":""}${confirmedDebitCount>0?" + "+confirmedDebitCount+" Debit Note"+(confirmedDebitCount>1?"s":""):""}${confirmedShortCount>0?" + "+confirmedShortCount+" Shortage"+(confirmedShortCount>1?"s":""):""}`;
                             return (<>
@@ -28522,7 +28531,7 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
                                     cursor:canApplyNow?"pointer":"not-allowed",fontSize:12,
                                     background:canApplyNow?C.accent:C.dim,
                                     color:canApplyNow?"#fff":C.muted}}>
-                                  {applyChecking ? "Checking…" : applyLabel}
+                                  {applyChecking ? "Checking…" : waitingSame>0 ? `Check ${waitingSame} possibly repeated shortage${waitingSame===1?"":"s"} first` : applyLabel}
                                 </button>
                                 <button onClick={()=>setScanResult(null)}
                                   style={{background:C.card2,color:C.muted,border:`1px solid ${C.border}`,borderRadius:6,
