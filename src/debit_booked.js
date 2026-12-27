@@ -56,3 +56,21 @@ export const answerWithin = (promise, ms) => {
   let t;
   return Promise.race([promise, new Promise((_, no) => { t = setTimeout(() => no(new Error(`no answer after ${Math.round(ms / 1000)} seconds`)), ms); })]).finally(() => clearTimeout(t));
 };
+
+// Shortages typed in by hand carry no debit number, so the same amount around the same time only means "possibly the same".
+// The owner decides; the app never decides for him. [] = nothing similar.
+const DAY = 86400000, WINDOW = 60;
+const hasDebitNo = (note) => /\b[A-Z]{2}\d{10}\b/i.test(String(note ?? "")) || /\bdebit(?: note)? \d{10}\b/i.test(String(note ?? ""));
+export const sameAmountByHand = (line, ctxs) => {
+  const amount = amountOf(line);
+  if (!debitNos(line).length || !amount) return [];
+  const at = Date.parse(line.invDate || ""), out = new Map();
+  (ctxs || []).forEach((c) => (c?.vehicles || []).forEach((v) => owed(v).forEach((x) => {
+    if (Math.abs(r2(x.amount) - amount) >= 1 || hasDebitNo(x.note)) return;
+    const gap = Math.abs(Date.parse(x.date || "") - at) / DAY;
+    if (gap > WINDOW) return;   // an unreadable date gives NaN, which is kept
+    out.set([v.truckNo, x.id || "", x.lrNo || "", x.date || ""].join("|"), { truckNo: v.truckNo, lrNo: x.lrNo || "", date: x.date || "", amount: r2(x.amount) });
+  })));
+  return [...out.values()];
+};
+export const unresolvedSame = (lines, ctxs) => (lines || []).filter((l) => l._tag === "shortage" && !l._notSame && sameAmountByHand(l, ctxs).length > 0);

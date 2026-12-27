@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { debitNos, debitNoInText, findBookedDebit, splitBooked, shortLineBooked, newlyBooked, answerWithin } from "../src/debit_booked.js";
+import { debitNos, debitNoInText, findBookedDebit, splitBooked, shortLineBooked, newlyBooked, answerWithin, sameAmountByHand, unresolvedSame } from "../src/debit_booked.js";
 import { parseAdviceMail } from "../src/advice_mail.js";
 let n = 0; const t = async (name, f) => { await f(); n++; console.log("ok -", name); };
 
@@ -99,12 +99,42 @@ await t("a database check that does not answer, or fails, is an error — never 
   assert.equal(await answerWithin(Promise.resolve(7), 1000), 7);
 });
 
+// Real case: advice of 18 Aug 2026 lists TL2601032863 for 8,910; the owner had typed the same shortage in by hand, without the debit number.
+const hand = { id: "h1", type: "shortage", date: "2026-08-19", qty: 0, lrNo: "SKLC1216", amount: 8910, note: "Manual/prev-year LR" };
+const aug = (o) => line({ invoiceNo: "TL2601032863", sapDoc: "1108076653", invDate: "2026-08-18", totalAmt: -8910, ...o });
+await t("a hand-typed shortage of the same amount is not proof, so it is reported as possibly the same — not as booked", () => {
+  const ctx = [{ vehicles: [V("AP16TE1255", hand)] }];
+  assert.equal(findBookedDebit(aug(), ctx[0]), null);
+  assert.deepEqual(sameAmountByHand(aug(), ctx), [{ truckNo: "AP16TE1255", lrNo: "SKLC1216", date: "2026-08-19", amount: 8910 }]);
+  assert.equal(sameAmountByHand(aug({ totalAmt: -8910.01 }), ctx).length, 1);
+});
+await t("not reported: another amount, a recovery, an entry with its own debit number, an entry months away, an expense line", () => {
+  const f = (e, l = aug()) => sameAmountByHand(l, [{ vehicles: [V("A", { ...hand, ...e })] }]).length;
+  assert.equal(f({ amount: 8900 }), 0); assert.equal(f({ type: "recovery" }), 0);
+  assert.equal(f({ note: "Shree debit note 1108432094 (inv KR2602013625) UTR 1960859540" }), 0);
+  assert.equal(f({ date: "2026-05-01" }), 0); assert.equal(f({ date: "2026-07-12" }), 1);
+  assert.equal(f({}, aug({ invoiceNo: "EXPLINE-0", sapDoc: null })), 0);
+});
+await t("a note that carries only a UTR still counts as typed without a debit number", () => {
+  assert.equal(sameAmountByHand(aug(), [{ vehicles: [V("A", { ...hand, note: "Payment advice UTR:1847141633 (assigned later via Action Items)" })] }]).length, 1);
+});
+await t("the same entry in the phone's copy and in the database is listed once; a missing date is still reported", () => {
+  const c = { vehicles: [V("A", { ...hand, date: "" })] };
+  assert.equal(sameAmountByHand(aug({ invDate: null }), [c, c, null]).length, 1);
+});
+await t("saving waits only for shortages that are possibly the same and not yet confirmed as different", () => {
+  const ctx = [{ vehicles: [V("A", hand)] }];
+  assert.equal(unresolvedSame([aug({ _tag: "shortage" })], ctx).length, 1);
+  assert.equal(unresolvedSame([aug({ _tag: "shortage", _notSame: true })], ctx).length, 0);
+  assert.equal(unresolvedSame([aug({ _tag: "skip" }), aug({ _tag: "debit" }), aug()], ctx).length, 0);
+});
+
 const require = createRequire(import.meta.url);
 const { buildSync } = require("esbuild"); const React = require("react"); const { renderToStaticMarkup } = require("react-dom/server");
 const dir = join(process.cwd(), "node_modules", ".cache", "bd-test"); mkdirSync(dir, { recursive: true });
 const out = join(dir, "b.mjs");
 buildSync({ entryPoints: ["src/BookedDebits.jsx"], bundle: true, format: "esm", platform: "node", outfile: out, external: ["react"], jsx: "transform" });
-const { BookedDebits } = await import(pathToFileURL(out).href);
+const { BookedDebits, PossiblySame } = await import(pathToFileURL(out).href);
 const C = { card: "#fff", text: "#111", muted: "#888", green: "#0a0", orange: "#e80" };
 const html = (booked) => renderToStaticMarkup(React.createElement(BookedDebits, { C, fmt: (x) => Number(x).toLocaleString("en-IN"), booked }));
 await t("the review screen says which vehicle has it and that it is not added again", () => {
@@ -116,5 +146,11 @@ await t("the review screen warns when the amounts differ, and shows nothing when
   const h = html(splitBooked([line({ totalAmt: -5200 })], [{ vehicles: [V("KA02B2", fromMail)] }]).booked);
   assert.ok(h.includes("differ") && h.includes("5,200") && h.includes("5,148"));
   assert.equal(html([]), "");
+});
+await t("the possibly-same box names the vehicle, LR and amount and asks for a clear confirmation", () => {
+  const h = (list) => renderToStaticMarkup(React.createElement(PossiblySame, { C, fmt: (x) => Number(x).toLocaleString("en-IN"), list, checked: false, onChange: () => {} }));
+  const x = h(sameAmountByHand(aug(), [{ vehicles: [V("AP16TE1255", hand)] }]));
+  for (const s of ["AP16TE1255", "SKLC1216", "8,910", "Skip", "checkbox"]) assert.ok(x.includes(s), s);
+  assert.equal(h([]), "");
 });
 console.log(n + " tests passed");
