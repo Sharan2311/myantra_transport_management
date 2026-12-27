@@ -25,6 +25,8 @@ let _drFormId = null;
 let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
 import { GrInbox } from "./GrInbox.jsx";
+import { splitBooked, newlyBooked, shortLineBooked, debitNoInText } from "./debit_booked.js";
+import { BookedDebits } from "./BookedDebits.jsx";
 import { allInboxPages, findPartyInvoices, scannedDiProblem, withTimeout, loadKnownInvoices, saveKnownInvoices } from "./gr_inbox.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
 import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr, similarPayment } from "./utr_check.js";
@@ -26083,6 +26085,27 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
   const [bulk, setBulk] = useState(null);   // {queue:[draft ids], total, done} while "Save clean advices" is running
   const [scanning,    setScanning]    = useState(false);
   const [scanError,   setScanError]   = useState(null);
+  // Debits already on a vehicle (or waiting in Action Items) must not be added again. This phone's vehicles can be old, so the
+  // database is read when an advice is opened and once more right before saving.
+  const [freshDebits, setFreshDebits] = useState(null);
+  const [applyNote, setApplyNote] = useState("");
+  const [applyChecking, setApplyChecking] = useState(false);
+  const applyingRef = useRef(false);
+  const scanResultRef = useRef(null); scanResultRef.current = scanResult;
+  const debitCtxs = [{vehicles, actionItems}, freshDebits];
+  const readFreshDebits = async () => {
+    const f = await withTimeout(DB.getBookedDebits(), 20000, "Database");
+    if((vehicles||[]).length>0 && f.vehicles.length===0) throw new Error("no vehicles came back");
+    return f;
+  };
+  const reviewKey = scanResult?.type==="payment" && !scanResult._bulk ? String(scanResult.utr||"")+"|"+String(scanResult._draftId||"") : "";
+  React.useEffect(()=>{
+    setApplyNote(""); setFreshDebits(null);
+    if(!reviewKey) return;
+    let live = true;
+    readFreshDebits().then(f=>{ if(live) setFreshDebits(f); }).catch(()=>{ /* checked again before saving; a failure there stops the save */ });
+    return ()=>{ live = false; };
+  },[reviewKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const [applyingInvoice, setApplyingInvoice] = useState(false);
   const [showManualInv, setShowManualInv] = useState(false);
   const [showAlert,   setShowAlert]   = useState(true);
@@ -26787,7 +26810,29 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
     setScanMaterial("Cement");
   };
 
-  const applyPaymentScan = () => {
+  // The Apply button. Debits and shortages are checked against the database first: if one is already there, or the check fails,
+  // nothing at all is saved and the reason is shown.
+  const applyCheckedPaymentScan = async () => {
+    if(!scanResult || scanResult.type!=="payment" || applyingRef.current) return;
+    const lines = (scanResult.invoices||[]).filter(i=>i._tag==="shortage"||i._tag==="debit");
+    if(lines.length===0 && !(scanResult.shortages||[]).length) { applyPaymentScan(); return; }
+    applyingRef.current = true; setApplyChecking(true); setApplyNote("");
+    try {
+      const fresh = await readFreshDebits();
+      if(scanResultRef.current!==scanResult) { setApplyNote("The advice was changed while it was being checked. Nothing was saved. Tap Apply again."); return; }
+      setFreshDebits(fresh);
+      const found = newlyBooked(lines, debitCtxs, fresh);
+      if(found.length>0) {
+        setApplyNote(`${found.map(x=>x.line.invoiceNo).join(", ")} ${found.length===1?"is":"are"} already in the app. Nothing was saved yet. See the green box, then tap Apply again.`);
+        return;
+      }
+      applyPaymentScan([{vehicles, actionItems}, fresh]);
+    } catch(e) {
+      setApplyNote(`Could not check whether these debits are already on a vehicle (${e?.message||e}). Nothing was saved. Try again.`);
+    } finally { applyingRef.current = false; setApplyChecking(false); }
+  };
+
+  const applyPaymentScan = (ctxs = debitCtxs) => {
     if(!scanResult || scanResult.type!=="payment") return;
     const utr=scanResult.utr, pDate=parseDD(scanResult.paymentDate);
     const dupPayment = (payments||[]).find(p=>p.utr===utr);
@@ -26806,10 +26851,14 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
       const n = (i.invoiceNo||"").trim();
       return n && savedInvoiceNos.has(n);
     });
-    const debitEntries = allInvList.filter(i => {
+    // Debits that are already on a vehicle or in Action Items are left out of everything saved below.
+    const debitSplit = splitBooked(allInvList.filter(i => {
       const n = (i.invoiceNo||"").trim();
       return n && !savedInvoiceNos.has(n);
-    });
+    }), ctxs);
+    const debitEntries = debitSplit.open;
+    if(debitSplit.booked.length>0) log && log(`DEBITS ALREADY IN APP, not added again: ${debitSplit.booked.map(x=>x.line.invoiceNo).join(", ")} · UTR:${utr}`);
+    const ledgerShorts = shorts.filter(s=>!shortLineBooked(s, ctxs));
 
     // Save ONLY entries user explicitly marked as Debit Note AND gave a category to.
     // Every debit — whether it started as an unmatched invoice or one of the
@@ -27026,9 +27075,9 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
     // as confirmedDebitEntries — nothing left to silently apply at this point.
 
     // Push shortages to vehicle shortage ledger (linked to LR)
-    if(shorts.length>0&&setVehicles){
+    if(ledgerShorts.length>0&&setVehicles){
       setVehicles(prev=>(prev||[]).map(v=>{
-        const vehicleShorts = shorts.filter(s=>{
+        const vehicleShorts = ledgerShorts.filter(s=>{
           const lrKey=(s.lrNo||"").trim();
           const trip=lrToTrip[lrKey];
           return trip && (trip.truckNo===v.truckNo || trip.truck===v.truckNo);
@@ -27600,7 +27649,7 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
             if(!part.ok) { alert("Enter an amount between ₹0.01 and ₹"+fmt(ai.amount||0)+"."); return; }
             const txn = {id:uid(), type:"shortage", date:ai.invoiceDate||today(),
               qty:0, lrNo:lrNo||ai.lrNo||"", amount:part.assigned,
-              note:`Payment advice UTR:${ai.invoiceNo} (assigned later via Action Items)`};
+              note:`Payment advice UTR:${ai.invoiceNo} (assigned later via Action Items)${debitNoInText(ai.note)?` · debit ${debitNoInText(ai.note)}`:""}`};
             const updated = {...veh,
               shortageOwed:(veh.shortageOwed||0)+part.assigned,
               shortageTxns:[...(veh.shortageTxns||[]),txn]};
@@ -28282,10 +28331,10 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
                           const n=(i.invoiceNo||"").trim();
                           return n && savedInvoiceNos.has(n);
                         });
-                        const debitInvs = (scanResult.invoices||[]).filter(i=>{
+                        const {booked:bookedDebits, open:debitInvs} = splitBooked((scanResult.invoices||[]).filter(i=>{
                           const n=(i.invoiceNo||"").trim();
                           return n && !savedInvoiceNos.has(n);
-                        });
+                        }), debitCtxs);
                         const dupUtr = (payments||[]).find(p=>p.utr===scanResult.utr);
                         const canApply = !dupUtr && creditInvs.length>0;
                         return (<>
@@ -28297,6 +28346,7 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
                               <div style={{color:C.muted,fontSize:11,marginTop:2}}>This payment is already in the system. Discard this scan.</div>
                             </div>
                           )}
+                          <BookedDebits C={C} fmt={fmtINR} booked={bookedDebits}/>
                           {/* Unmatched entries — user decides per invoice */}
                           {debitInvs.length>0 && (
                             <div style={{background:"#fef9ec",border:`1.5px solid ${C.orange}`,borderRadius:10,
@@ -28464,20 +28514,21 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
                             const canApplyNow = !dupUtr && (creditInvs.length>0||confirmedDebitCount>0||confirmedShortCount>0||confirmedInvCount>0);
                             const applyLabel = dupUtr ? "Already Saved"
                               : `✓ Apply${(creditInvs.length+confirmedInvCount)>0?" — Mark "+(creditInvs.length+confirmedInvCount)+" Invoice"+((creditInvs.length+confirmedInvCount)>1?"s":"")+" Paid":""}${confirmedDebitCount>0?" + "+confirmedDebitCount+" Debit Note"+(confirmedDebitCount>1?"s":""):""}${confirmedShortCount>0?" + "+confirmedShortCount+" Shortage"+(confirmedShortCount>1?"s":""):""}`;
-                            return (
+                            return (<>
+                              {applyNote && <div style={{background:C.red+"11",border:`1px solid ${C.red}55`,borderRadius:8,padding:"9px 12px",marginBottom:8,color:C.red,fontSize:12,fontWeight:700}}>{applyNote}</div>}
                               <div style={{display:"flex",gap:8}}>
-                                <button onClick={applyPaymentScan} disabled={!canApplyNow}
+                                <button onClick={applyCheckedPaymentScan} disabled={!canApplyNow||applyChecking}
                                   style={{flex:1,border:"none",borderRadius:6,padding:"10px",fontWeight:700,
                                     cursor:canApplyNow?"pointer":"not-allowed",fontSize:12,
                                     background:canApplyNow?C.accent:C.dim,
                                     color:canApplyNow?"#fff":C.muted}}>
-                                  {applyLabel}
+                                  {applyChecking ? "Checking…" : applyLabel}
                                 </button>
                                 <button onClick={()=>setScanResult(null)}
                                   style={{background:C.card2,color:C.muted,border:`1px solid ${C.border}`,borderRadius:6,
                                     padding:"10px 14px",cursor:"pointer",fontSize:12}}>Discard</button>
                               </div>
-                            );
+                            </>);
                           })()}
                         </>);
                       })()}

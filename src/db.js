@@ -544,6 +544,18 @@ export const DB = {
     return trips;
   },
   // Which of these DI numbers already have a trip, whatever the user's role shows him. Throws if the check fails.
+  // Shortage debits already in the app, read straight from the database. Kept apart from getVehicles on purpose: that one also
+  // records what this phone knows about each vehicle, which decides what a later save may leave out. Errors are thrown.
+  getBookedDebits: async () => {
+    const [v, a] = await Promise.all([
+      fetchPaginated(() => supabase.from('mye_vehicles').select('id,truck_no,shortage_txns').order('id')),
+      fetchPaginated(() => supabase.from('mye_action_items').select('id,type,status,amount,note').eq('type', 'unassigned_shortage').order('id')),
+    ]);
+    return {
+      vehicles: v.map(r => ({ truckNo: r.truck_no, shortageTxns: r.shortage_txns || [] })),
+      actionItems: a.map(r => ({ type: r.type, status: r.status || 'open', amount: +(r.amount || 0), note: r.note || '' })),
+    };
+  },
   findTripDis: async (dis) => {
     const found = new Set();
     for (let i = 0; i < dis.length; i += 40) {
