@@ -50,3 +50,9 @@ export const shortLineBooked = (s, ctxs) => {
     return items.length ? { where: "vehicle", items, total: items[0].amount, amount, sameAmount: true } : null;
   });
 };
+
+// A check that never answers must not leave the save hanging.
+export const answerWithin = (promise, ms) => {
+  let t;
+  return Promise.race([promise, new Promise((_, no) => { t = setTimeout(() => no(new Error(`no answer after ${Math.round(ms / 1000)} seconds`)), ms); })]).finally(() => clearTimeout(t));
+};

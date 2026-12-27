@@ -543,7 +543,6 @@ export const DB = {
     }
     return trips;
   },
-  // Which of these DI numbers already have a trip, whatever the user's role shows him. Throws if the check fails.
   // Shortage debits already in the app, read straight from the database. Kept apart from getVehicles on purpose: that one also
   // records what this phone knows about each vehicle, which decides what a later save may leave out. Errors are thrown.
   getBookedDebits: async () => {
@@ -556,6 +555,7 @@ export const DB = {
       actionItems: a.map(r => ({ type: r.type, status: r.status || 'open', amount: +(r.amount || 0), note: r.note || '' })),
     };
   },
+  // Which of these DI numbers already have a trip, whatever the user's role shows him. Throws if the check fails.
   findTripDis: async (dis) => {
     const found = new Set();
     for (let i = 0; i < dis.length; i += 40) {

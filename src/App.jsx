@@ -25,7 +25,7 @@ let _drFormId = null;
 let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
 import { GrInbox } from "./GrInbox.jsx";
-import { splitBooked, newlyBooked, shortLineBooked, debitNoInText } from "./debit_booked.js";
+import { splitBooked, newlyBooked, shortLineBooked, debitNoInText, answerWithin } from "./debit_booked.js";
 import { BookedDebits } from "./BookedDebits.jsx";
 import { allInboxPages, findPartyInvoices, scannedDiProblem, withTimeout, loadKnownInvoices, saveKnownInvoices } from "./gr_inbox.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
@@ -26094,7 +26094,7 @@ function Payments({payments, setPayments, trips, setTrips, fyTrips, vehicles, se
   const scanResultRef = useRef(null); scanResultRef.current = scanResult;
   const debitCtxs = [{vehicles, actionItems}, freshDebits];
   const readFreshDebits = async () => {
-    const f = await withTimeout(DB.getBookedDebits(), 20000, "Database");
+    const f = await answerWithin(DB.getBookedDebits(), 20000);
     if((vehicles||[]).length>0 && f.vehicles.length===0) throw new Error("no vehicles came back");
     return f;
   };

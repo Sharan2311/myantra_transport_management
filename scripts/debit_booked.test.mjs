@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { debitNos, debitNoInText, findBookedDebit, splitBooked, shortLineBooked, newlyBooked } from "../src/debit_booked.js";
+import { debitNos, debitNoInText, findBookedDebit, splitBooked, shortLineBooked, newlyBooked, answerWithin } from "../src/debit_booked.js";
 import { parseAdviceMail } from "../src/advice_mail.js";
 let n = 0; const t = async (name, f) => { await f(); n++; console.log("ok -", name); };
 
@@ -91,6 +91,12 @@ await t("a real payment-advice line (e-mail format) gives the numbers we match o
   const a = parseAdviceMail(mail);
   assert.deepEqual(debitNos(a.invoices[0]), ["MH2601147042", "1109184554"]);
   assert.ok(findBookedDebit(a.invoices[0], { vehicles: [V("KA02B2", fromMail)] }));
+});
+
+await t("a database check that does not answer, or fails, is an error — never 'nothing found'", async () => {
+  await assert.rejects(answerWithin(new Promise(() => {}), 1000 / 50), /no answer/);
+  await assert.rejects(answerWithin(Promise.reject(new Error("offline")), 1000), /offline/);
+  assert.equal(await answerWithin(Promise.resolve(7), 1000), 7);
 });
 
 const require = createRequire(import.meta.url);
