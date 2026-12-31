@@ -23,5 +23,7 @@ export const dieselRequestInsertRow = (record) => {
     created_by: record.createdBy, created_at: record.createdAt,
     // written only for a full tank, so a project without the column keeps working for every normal request
     ...(record.fullTank ? { full_tank: true } : {}),
+    // same for murum: cement rows never carry the column, so a project without it keeps working
+    ...(String(record.material||"").trim().toLowerCase()==="murum" ? { material: "murum" } : {}),
   };
 };

@@ -35,6 +35,8 @@ export default function DieselQuick() {
   const [truck, setTruck] = useState("");
   const [diesel, setDiesel] = useState("");
   const [fullTank, setFullTank] = useState(false);
+  const [material, setMaterial] = useState("");   // "" = cement, "murum"; the toggle shows only where the Murum feature is on
+  const murumOn = RC.features?.murum === true;
   const [cash, setCash] = useState("");
   const [pumpId, setPumpId] = useState("");
   const [sugg, setSugg] = useState([]);
@@ -81,16 +83,16 @@ export default function DieselQuick() {
         if (q.length >= 6) {
           const [{ data: v }, { data: rq }] = await Promise.all([
             supabase.from("mye_vehicles").select("loan,loan_recovered,shortage_owed,shortage_recovered,deduct_per_trip,shortage_deduct_per_trip").eq("truck_no", q).limit(1),
-            supabase.from("mye_diesel_requests").select("id,indent_no,truck_no,pump_id,status,loan_added,date,pin,amount,diesel_amount,cash_amount").eq("truck_no", q).limit(200),
+            supabase.from("mye_diesel_requests").select("*").eq("truck_no", q).limit(200),
           ]);
           setVeh(v && v[0] || null);
-          const b = createBlock((rq || []).map(mapRequestRow), q);
+          const b = createBlock((rq || []).map(mapRequestRow), q, material);
           setBlockMsg(b ? `Blocked: ${b.kind} Indent #${b.indentNo} exists for ${q}. ${b.message}` : "");
         }
       } catch (_) { /* suggestions are optional */ }
     }, 300);
     return () => clearTimeout(h);
-  }, [truck, boot.state]);
+  }, [truck, boot.state, material]);
 
   const submit = async () => {
     if (inFlight.current) return;
@@ -106,17 +108,17 @@ export default function DieselQuick() {
       const dieselComp = createDieselPart(fullTank ? "full" : "amount", diesel), cashComp = +cash;
       // This vehicle's own requests + the highest indent number: two tiny queries, in parallel.
       const [rq, hi] = await Promise.all([
-        supabase.from("mye_diesel_requests").select("id,indent_no,truck_no,pump_id,status,loan_added,date,pin,amount,diesel_amount,cash_amount").eq("truck_no", tn).limit(200),
+        supabase.from("mye_diesel_requests").select("*").eq("truck_no", tn).limit(200),
         supabase.from("mye_diesel_requests").select("indent_no").lt("indent_no", 10000).order("indent_no", { ascending: false }).limit(1),
       ]);
       if (rq.error || hi.error) { const m = "Could not check existing requests: " + (rq.error || hi.error).message + ". Nothing was saved — check the network and tap again."; dg.failed(m); alert(m); return; }
       const mine = (rq.data || []).map(mapRequestRow);
-      const blk = createBlock(mine, tn);   // one vehicle, one request at a time: confirmed or open blocks a new one
+      const blk = createBlock(mine, tn, material);   // one vehicle, one request at a time: confirmed or open blocks a new one
       if (blk) { stop(`Blocked: ${blk.kind} Indent #${blk.indentNo} exists for ${tn}\n\n${blk.message}`); return; }
       const pin = pickPin(mine, tn);
-      const sig = [tn, dieselComp, cashComp, pumpId, fullTank ? "FT" : ""].join("|");
+      const sig = [tn, dieselComp, cashComp, pumpId, fullTank ? "FT" : "", material].join("|");
       if (!form.current.id || form.current.sig !== sig) form.current = { id: uid(), sig };
-      const build = (indentNo) => ({ id: form.current.id, indentNo, truckNo: tn, pumpId, amount: dieselComp + cashComp, dieselAmount: dieselComp, cashAmount: cashComp, ...(fullTank ? { fullTank: true } : {}),
+      const build = (indentNo) => ({ id: form.current.id, indentNo, truckNo: tn, pumpId, amount: dieselComp + cashComp, dieselAmount: dieselComp, cashAmount: cashComp, ...(fullTank ? { fullTank: true } : {}), ...(murumOn && material === "murum" ? { material: "murum" } : {}),
         date: today(), pin, status: "open", requestedBy: user.username, createdBy: user.username, createdAt: nowTs() });
       const res = await DB.createDieselRequestSafe(build, nextIndentFrom(hi.data));
       if (!res.success) { dg.failed(res.error || "unknown error"); alert("Could not create diesel request: " + res.error); return; }
@@ -135,7 +137,7 @@ export default function DieselQuick() {
         } catch (_) { /* the request itself is saved; the vehicle can be added later */ }
       }
       setDone(req);
-      setTruck(""); setDiesel(""); setFullTank(false); setCash(""); setPumpId(""); setVeh(null);
+      setTruck(""); setDiesel(""); setFullTank(false); setMaterial(""); setCash(""); setPumpId(""); setVeh(null);
     } catch (e) {
       dg.failed("Error in the app: " + (e?.message || e));
       alert("The request was NOT confirmed as saved: " + (e?.message || e) + "\n\nIt may or may not have been saved. Tap again — the same form will not create a second request.");
@@ -197,6 +199,13 @@ export default function DieselQuick() {
           <input value={truck} onChange={(e) => setTruck(e.target.value.toUpperCase())} placeholder="e.g. KA32B1234" autoCapitalize="characters" autoComplete="off" style={inp} />
           {sugg.length > 0 && <div style={{ marginTop: 6, display: "flex", flexWrap: "wrap", gap: 6 }}>{sugg.map((s) => <button key={s.truck_no} onClick={() => setTruck(s.truck_no)} style={{ background: C.card2, color: C.text, border: `1px solid ${C.border}`, borderRadius: 16, padding: "6px 10px", fontSize: 13 }}>{s.truck_no}{s.owner_name ? " · " + s.owner_name : ""}</button>)}</div>}
           {blockMsg && <div style={{ marginTop: 8, background: C.red + "14", border: `1px solid ${C.red}`, color: C.red, borderRadius: 8, padding: 10, fontSize: 13, fontWeight: 700 }}>{blockMsg}</div>}
+          {murumOn && (
+            <div style={{ display: "flex", gap: 6, marginTop: 12 }} data-testid="quick-material">
+              {[["", "🏗️ Cement"], ["murum", "⛏️ Murum"]].map(([v, l]) => (
+                <button key={v || "cement"} type="button" onClick={() => setMaterial(v)} style={{ flex: 1, padding: "9px 4px", fontSize: 13, fontWeight: 800, borderRadius: 10, border: `2px solid ${material === v ? C.teal : C.border}`, background: material === v ? C.teal + "22" : "transparent", color: material === v ? C.teal : C.muted }}>{l}</button>
+              ))}
+            </div>
+          )}
           <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
             <div style={{ flex: 1 }}>
               <div style={{ display: "flex", gap: 4, marginBottom: 4 }}>

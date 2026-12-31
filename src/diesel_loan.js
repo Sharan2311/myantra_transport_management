@@ -1,3 +1,4 @@
+import { isMurumDiesel } from "./diesel_material.js";
 // Owner action: add a confirmed (not attached) diesel request to the vehicle's loan and keep the request on record.
 export const LOAN_NOTE = "Extra diesel filled but not loaded and hence added this amount in loan for vehicle";
 
@@ -5,6 +6,7 @@ export const loanTxnId = (reqId) => `LOAN-DSLREQ-${reqId}`;
 
 export function canAddToLoan(req) {
   if (!req) return "No request";
+  if (isMurumDiesel(req)) return "A murum fill is charged to the vehicle owner in the Murum module, never to a loan";
   if (req.status !== "confirmed") return "Only a confirmed request can be added to the loan";
   if (req.lrNo || req.tripId) return "This request is already attached to an LR";
   if (req.loanAdded) return "Already added to the vehicle loan";
@@ -46,6 +48,7 @@ export const isClosedNoLoan = (req) => !!req && req.loanAdded === true && req.lo
 
 export function canCloseNoLoan(req) {
   if (!req) return "No request";
+  if (isMurumDiesel(req)) return "A murum fill is handled in the Murum module";
   if (req.status !== "confirmed") return "Only a confirmed request can be closed";
   if (req.lrNo || req.tripId) return "This request is already attached to an LR";
   if (isClosedNoLoan(req)) return "Already closed";
@@ -63,7 +66,7 @@ export function closeWithoutLoan(req, { by, at }) {
 // Not recovered first, oldest first, so the ones that need action are at the top.
 export function unattachedConfirmed(requests, nowMs = Date.now()) {
   const list = (requests || [])
-    .filter((r) => r && r.status === "confirmed" && !r.lrNo && !r.tripId)
+    .filter((r) => r && r.status === "confirmed" && !r.lrNo && !r.tripId && !isMurumDiesel(r))
     .map((r) => {
       const t = Date.parse(`${r.date}T00:00:00+05:30`);
       const ageDays = Number.isFinite(t) ? Math.max(0, Math.floor((nowMs - t) / 86400000)) : null;

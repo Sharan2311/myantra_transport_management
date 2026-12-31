@@ -5,6 +5,7 @@ import { mergeVehicleForSave } from './vehicle_merge.js'
 import { normalizeUtr, utrLikePattern } from './utr_check.js'
 import { UTR_SOURCES, describeUses, keepExact } from './utr_anywhere.js'
 import { dieselRequestInsertRow } from './diesel_insert_row.js'
+import { MURUM, MURUM_KEYS, murumDieselFromDB } from './murum_tables.js'
 
 const tripFromDB = r => ({
   id: r.id, type: r.type, lrNo: r.lr_no, diNo: r.di_no, truckNo: r.truck_no,
@@ -554,6 +555,19 @@ export const DB = {
       actionItems: a.map(r => ({ type: r.type, status: r.status || 'open', amount: +(r.amount || 0), note: r.note || '' })),
     };
   },
+  // Which of these DI numbers already have a trip, whatever the user's role shows him. Throws if the check fails.
+  findTripDis: async (dis) => {
+    const found = new Set();
+    for (let i = 0; i < dis.length; i += 40) {
+      const part = dis.slice(i, i + 40).filter(d => /^\d{10}$/.test(d));
+      if (part.length === 0) continue;
+      const { data, error } = await supabase.from('mye_trips').select('di_no').or(part.map(d => `di_no.ilike.*${d}*`).join(','));
+      if (error) throw new Error('Could not check which GRs already have a trip: ' + error.message);
+      const have = new Set((data||[]).flatMap(r => String(r.di_no||'').split('+').map(s => s.trim())));
+      part.forEach(d => { if (have.has(d)) found.add(d); });
+    }
+    return found;
+  },
   getTripsAll: async () => {
     const data = await fetchPaginated(() => supabase.from('mye_trips').select('*').order('date', {ascending: false}).order('id'));
     return (data||[]).map(tripFromDB);
@@ -814,6 +828,7 @@ export const DB = {
         loanAddedBy: r.loan_added_by||'',
         loanAddedAt: r.loan_added_at||'',
         fullTank: r.full_tank===true,
+        material: r.material||'',
       }));
     } catch(e) { console.warn('mye_diesel_requests not ready:', e.message); return []; }
   },
@@ -902,6 +917,8 @@ export const DB = {
       loan_added: r.loanAdded===true,
       // written only when set, so saving works on a project that has no full_tank column yet
       ...(r.fullTank ? { full_tank: true } : {}),
+      // murum only, so cement saves never touch the column
+      ...(String(r.material||'').trim().toLowerCase()==='murum' ? { material: 'murum' } : {}),
       // written only when set, so saving works before the no_auto_attach column exists on a project
       ...(r.noAutoAttach ? { no_auto_attach: true } : {}),
       // trip picked at confirmation (pump operator or owner); the owner's app attaches to it — see diesel_autoattach.js
@@ -1391,6 +1408,8 @@ export const HuskDB = {
       try { out[k] = await fetchAll(HUSK[k].table, HUSK[k].from); }
       catch (e) { out[k] = []; missing.push(HUSK[k].table); console.warn(HUSK[k].table + ' not ready:', e.message); }
     }));
+    try { out.dieselRequests = (await fetchPaginated(() => supabase.from('mye_diesel_requests').select('*').eq('material', 'murum').order('id'))).map(murumDieselFromDB); }
+    catch (e) { out.dieselRequests = []; missing.push('mye_diesel_requests.material'); console.warn('murum diesel not ready:', e.message); }
     out.missing = missing;
     return out;
   },
@@ -1401,4 +1420,27 @@ export const HuskDB = {
     if (error) throw error;
   },
   remove: (key, id) => withRetry(() => deleteOne(HUSK[key].table, id)),
+};
+
+// ─── MURUM MODULE ────────────────────────────────────────────────────────────
+// Murum (road material) supply. Fifteen mye_murum_* tables (supabase/migrations/2026_12_murum_module.sql). The field maps live in
+// murum_tables.js so scripts/murum_tables.test.mjs can check them against the SQL. Every failure throws, so the screen shows it.
+export const MurumDB = {
+  // A table that does not exist yet (SQL not run on this project) comes back as [] and is listed in `missing`.
+  loadAll: async () => {
+    const out = {}; const missing = [];
+    await Promise.all(MURUM_KEYS.map(async k => {
+      try { out[k] = await fetchAll(MURUM[k].table, MURUM[k].from); }
+      catch (e) { out[k] = []; missing.push(MURUM[k].table); console.warn(MURUM[k].table + ' not ready:', e.message); }
+    }));
+    out.missing = missing;
+    return out;
+  },
+  save: (key, rec) => withRetry(() => upsertOne(MURUM[key].table, MURUM[key].to, rec)),
+  saveMany: async (key, recs) => {
+    if (!recs.length) return;
+    const { error } = await supabase.from(MURUM[key].table).upsert(recs.map(MURUM[key].to), { onConflict: 'id' });
+    if (error) throw error;
+  },
+  remove: (key, id) => withRetry(() => deleteOne(MURUM[key].table, id)),
 };
