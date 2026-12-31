@@ -13,8 +13,9 @@ import { createBlock } from "./diesel_create_guard.js";
 import { validateCreate, createDieselPart, FULL_TANK_LABEL, confirmError, fullTankPending } from "./diesel_full_tank.js";
 import { C, fmt } from "./theme.js";
 import { pumpOwedAmount } from "./diesel_owed.js";
-import { visiblePartyTrips } from "./party_trips.js";
+import { isMurumDiesel, cementOnly } from "./diesel_material.js";
 import { parsePumpSlipEntries } from "./pump_slip_parse.js";
+import { visiblePartyTrips } from "./party_trips.js";
 import { applyRequestToLoan, canAddToLoan, unattachedConfirmed, canCloseNoLoan, closeWithoutLoan } from "./diesel_loan.js";
 
 // One filled diesel-request form = one request. The lock stops a second click while the first is still saving; the id
@@ -23,8 +24,10 @@ let _drInFlight = false;
 let _drFormId = null;
 let _drFormSig = "";
 import { isImportable, runPool } from "./drive_multi.js";
+import { GrInbox } from "./GrInbox.jsx";
 import { splitBooked, newlyBooked, shortLineBooked, debitNoInText, answerWithin, sameAmountByHand, unresolvedSame } from "./debit_booked.js";
 import { BookedDebits, PossiblySame } from "./BookedDebits.jsx";
+import { allInboxPages, findPartyInvoices, scannedDiProblem, withTimeout, loadKnownInvoices, saveKnownInvoices } from "./gr_inbox.js";
 import { extractDriveId, parseDriveLink, setDriveFolders, getDriveRoot, DRIVE_KEYS } from "./drive_config.js";
 import { checkUtr, findDuplicateUtr, verifyUtr, normalizeUtr, similarPayment } from "./utr_check.js";
 import { utrUsedMessage } from "./utr_anywhere.js";
@@ -49,6 +52,7 @@ import { normDI, partyGrFile, partyDocsMissing, matchInvoices, routeDroppedDocs 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { DB } from "./db.js";
 import HuskMod from "./Husk.jsx";
+import MurumMod from "./Murum.jsx";
 import VolumeReport from "./VolumeReport.jsx";
 import { DieselReqCard, DieselOwnerTools, DieselPinReveal } from "./DieselReqCard.jsx";
 import { featureEnabled } from "./feature_gate.js";
@@ -661,6 +665,8 @@ const FEATURE_CATALOG = [
   {key:"husk_manager",      label:"Husk Manager",                  cat:"Platform",            plans:["enterprise"]},
   // Volume & Turnover report: switched on per client by a client_features row only (no plan includes it)
   {key:"volume_report",     label:"Volume & Turnover Report",      cat:"Reports & Compliance",plans:[]},
+  // Murum supply module: switched on per client by a client_features row only (no plan includes it)
+  {key:"murum",             label:"Murum Supply",                  cat:"Platform",            plans:[]},
 ];
 
 // Plan → set of enabled feature keys
@@ -683,7 +689,7 @@ function computeEffectiveFeatures(plan, overrides={}, rcFeatures={}) {
 
 // ─── ROLES ────────────────────────────────────────────────────────────────────
 const ROLES = {
-  owner:         {label:"Owner",               color:C.accent,  perms:["trips","inbound","gypsum","billing","settlement","vehicles","employees","payments","reports","reminders","diesel","tafal","admin","driverPay","party_portal","unbilled_oversight","tasks","husk_entry","husk_view","husk_manage","husk_profit","recovery","tonnage"]},
+  owner:         {label:"Owner",               color:C.accent,  perms:["trips","inbound","gypsum","billing","settlement","vehicles","employees","payments","reports","reminders","diesel","tafal","admin","driverPay","party_portal","unbilled_oversight","tasks","husk_entry","husk_view","husk_manage","husk_profit","murum_view","murum_manage","recovery","tonnage"]},
   manager:       {label:"Manager",             color:C.blue,    perms:["trips","inbound","gypsum","billing","settlement","vehicles","employees","payments","reports","reminders","diesel","tafal","driverPay","party_portal","unbilled_oversight","tasks"]},
   fleet_manager: {label:"Cement Fleet Manager",color:C.teal,    perms:["cement_trips","billing","diesel","driverPay_view"]},
   fleet_mgr_nd:  {label:"Fleet Mgr (No Diesel Req)",color:"#0891b2", perms:["cement_trips","billing","diesel_view","driverPay_view"]},
@@ -1445,6 +1451,7 @@ function BottomNav({tab, setTab, user, trips, driverPays, vehicles, dieselReques
     const twoDaysAgoNav = (() => { const d=new Date(); d.setDate(d.getDate()-2); return d.toISOString().slice(0,10); })();
     return (dieselRequests||[]).filter(r=>{
       if(r.status==="attached"||r.status==="done") return false;
+      if(isMurumDiesel(r) && r.status==="confirmed") return false; // a confirmed murum fill never waits for an LR
       if(r.status!=="open"&&r.status!=="confirmed") return false;
       const m=(r.createdAt||"").match(/(\d{2})\/(\d{2})\/(\d{2})/);
       const rd = m?`20${m[3]}-${m[2]}-${m[1]}`:(r.date||"");
@@ -1484,6 +1491,7 @@ const MORE_TABS = [
   {id:"tasks",        icon:"✅",label:"Tasks",          perm:"tasks",        group:"ops",     feat:"task_management"},
   {id:"party_portal", icon:"📋",label:"Party Portal",   perm:"party_portal", group:"ops",     feat:"party_billing"},
   {id:"husk",        icon:"🌾",label:"Husk",           perm:"husk_view",    group:"ops"},
+  {id:"murum",       icon:"⛏️",label:"Murum",          perm:"murum_view",   group:"ops",     feat:"murum"},
   {id:"driverPay", icon:"🏧",label:"Driver Pay",     perm:"driverPay",    group:"money",   feat:"driver_pay"},
   {id:"settlement",icon:"💵",label:"Settlement",     perm:"settlement",   group:"money",   feat:"driver_pay"},
   {id:"tafal",     icon:"🤝",label:"TAFAL",          perm:"tafal",        group:"money",   feat:"tafal"},
@@ -2468,6 +2476,9 @@ function AppMain() {
   const [pumps,       setPumps,       rPu,reloadPumps]       = useDB(DB.getPumps,       [],             300, tableEnabled("pumps"));
   const [indents,        setIndents,        rI,  reloadIndents]       = useDB(DB.getIndents,       [],  300, tableEnabled("indents"));
   const [dieselRequests, setDieselRequests, rDR, reloadDieselRequests] = useDB(DB.getDieselRequests, [], 300, tableEnabled("dieselRequests"));
+  // Murum fills stay in the full list (the pump is owed for them, and they are confirmed on the Diesel screen) but every trip,
+  // loan and auto-attach screen gets this cement-only list: a murum fill is charged to the owner in the Murum module instead.
+  const cementDiesel = React.useMemo(() => cementOnly(dieselRequests), [dieselRequests]);
   const [tasks, setTasks, rTasks, reloadTasks] = useDB(DB.getTasks, [], 300, tableEnabled("tasks"));
 
   // ── Phase 3 (650ms) — 6 connections ──────────────────────────────────────────
@@ -2785,7 +2796,7 @@ function AppMain() {
     pumps, setPumps:dbSetPumps,
     indents, setIndents:dbSetIndents,
     pumpPayments, setPumpPayments:dbSetPumpPayments,
-    dieselRequests, setDieselRequests:dbSetDieselRequests, dieselRequestsReady: rDR,
+    dieselRequests: cementDiesel, allDieselRequests: dieselRequests, setDieselRequests:dbSetDieselRequests, dieselRequestsReady: rDR,
     settings:settings||{tafalPerTrip:300}, setSettings:dbSetSettings,
     driverPays, setDriverPays:dbSetDriverPays, addSavedDriverPays, reloadDriverPays,
     expenses, setExpenses:dbSetExpenses,
@@ -2931,7 +2942,7 @@ function AppMain() {
     const toClear    = []; // request now has an LR, or no longer exists — just remove the item
     const toEscalate = []; // 7+ days, still no LR, has an assignable employee — convert to loan
     open.forEach(ai => {
-      const req = (dieselRequests||[]).find(r => String(r.indentNo)===ai.dieselIndentNo);
+      const req = (cementDiesel||[]).find(r => String(r.indentNo)===ai.dieselIndentNo);
       if(!req || req.lrNo || req.loanAdded) { toClear.push(ai); return; }
       const created = new Date(ai.createdAt);
       if(isNaN(created) || created > sevenDaysAgo) return; // not due yet
@@ -3021,7 +3032,7 @@ function AppMain() {
   const autoAttachTried = React.useRef(new Set());
   useEffect(() => {
     if(!user || !isOwnerOrManager(user) || !(rT && rDR && rDP && rPR)) return;
-    for(const r of (dieselRequests||[])) {
+    for(const r of (cementDiesel||[])) {
       if(autoAttachTried.current.has(r.id) || !(r.chosenTripId || isFreshConfirmed(r))) continue;
       const d = decideAttach(r, {trips, driverPays, paymentRequests});
       if(d.action !== "attach") continue;
@@ -3217,6 +3228,7 @@ function AppMain() {
         <ErrorBoundary>
         {tab==="dashboard"  && user?.role!=="pump_operator" && user?.role!=="pump_uploader" && !isPureSelfWalletRole(user?.role) && !isParty && !isHuskOnly && <Dashboard {...sp} setTab={setTab} />}
         {tab==="husk"       && can(user,"husk_view")  && <HuskMod user={user} log={log} ui={{C,Btn,Field,Sheet,KPI,PillBar,fmt,today,uid,nowTs,can:p=>can(user,p),Scan:canFeature("payment_scan")?ScanPaymentBtn:null}} />}
+        {tab==="murum"      && can(user,"murum_view") && canFeature("murum") && <MurumMod user={user} log={log} ui={{C,Btn,Field,Sheet,KPI,PillBar,fmt,today,uid,nowTs,can:p=>can(user,p),Scan:canFeature("payment_scan")?ScanPaymentBtn:null}} />}
         {tab==="trips"      && can(user,"trips")      && <Trips      {...sp} tripType="outbound" />}
         {tab==="inbound"    && can(user,"inbound")    && <Trips      {...sp} tripType="inbound" />}
         {tab==="billing"    && can(user,"billing")    && <Billing    {...sp} />}
@@ -3225,8 +3237,8 @@ function AppMain() {
         {tab==="recovery"   && can(user,"recovery")   && <RecoveryMod {...sp} user={user} />}
         {tab==="tonnage"    && can(user,"tonnage")    && <TonnageMod {...sp} user={user} />}
         {tab==="drivefolders" && can(user,"admin")    && <DriveFoldersMod settings={settings} setSettings={dbSetSettings} user={user} log={log} />}
-        {tab==="diesel"     && can(user,"diesel")     && <DieselMod  {...sp} viewOnly={!canEdit(user,"diesel")} />}
-        {tab==="pump_portal"&& can(user,"pump_portal")&& <PumpPortal {...sp} />}
+        {tab==="diesel"     && can(user,"diesel")     && <DieselMod  {...sp} dieselRequests={dieselRequests} viewOnly={!canEdit(user,"diesel")} />}
+        {tab==="pump_portal"&& can(user,"pump_portal")&& <PumpPortal {...sp} dieselRequests={dieselRequests} />}
         {tab==="party_portal"&&can(user,"party_portal")&&<PartyPortal {...sp} users={users} />}
         {tab==="gypsum"      && can(user,"gypsum")      && <GypsumTrips {...sp} />}
         {tab==="tasks"       && can(user,"tasks")       && <TasksMod    {...sp} />}
@@ -4441,6 +4453,10 @@ Rules:
       // never reaches here; it comes back as data.error above instead.
       const extracted = data;
 
+      // From "Unprocessed GRs from Drive": the portal's file name carries the DI, so a different DI is a misread.
+      const _diProblem = scannedDiProblem(file._gr?.di, normDI(extracted.diNo));
+      if(_diProblem) throw new Error(_diProblem);
+
       // Block documents that belong to a different transporter than us
       if(extracted.transporterName && !isOwnTransporter(extracted.transporterName)) {
         throw new Error(`This document is for transporter "${extracted.transporterName}", not ${RC.companyName}. Upload rejected — please check you selected the right file.`);
@@ -4618,6 +4634,47 @@ Rules:
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, scanningNow]);
+
+  // ── Party GRs taken from Drive → fetch their invoice from the same Drive folder ──
+  const [grInboxOpen, setGrInboxOpen] = useState(false);
+  const grFilesRef = useRef([]);            // every file of the daily GR folders, from the last listing
+  const knownInvoicesRef = useRef(null); // invoice no → {di, partyName}: no invoice is read twice
+  const invoiceTriedRef = useRef(new Set());  // items already searched for automatically
+  const [invoiceSearch, setInvoiceSearch] = useState({busy:"", missing:[], failures:[]});
+  const grQueuedDis = useMemo(()=>new Set(items.map(x=>x.file?._gr?.di || normDI(x.extracted?.diNo)).filter(Boolean)), [items]);
+  const needDriveInvoice = doneItems.filter(x=>x.orderType==="party" && !x.invoiceFile && x.file?._gr);
+  const scanInvoiceDI = async (file) => {
+    const base64 = await fileToBase64(file);
+    const resp = await fetch("/.netlify/functions/scan-di", { method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({ base64, anthropicKey:RC.anthropicKey, mediaType:"application/pdf", promptType:"di", docType:"invoice", expectedTransporter:RC.companyName }) });
+    const data = await resp.json();
+    if(!resp.ok || data.error) throw new Error(data.error||`Server returned ${resp.status}`);
+    if(data._transporterMismatch) throw new Error(data._transporterMismatchMsg || "This invoice belongs to a different transporter");
+    logScan("di_scan", true, data._costInr||0);
+    return { di:normDI(data.diNo), partyName:data.partyName||"" };
+  };
+  const searchPartyInvoices = async (list) => {
+    list.forEach(x=>invoiceTriedRef.current.add(x.id));
+    setInvoiceSearch({busy:"Looking for the party invoices in Drive…", missing:[], failures:[]});
+    const store = (()=>{ try { return window.localStorage; } catch { return null; } })();
+    const known = knownInvoicesRef.current = knownInvoicesRef.current || loadKnownInvoices(store);
+    try {
+      const r = await findPartyInvoices({ items:list, files:grFilesRef.current, known,
+        download:f=>withTimeout(driveDownload(f), 45000, "Downloading from Drive"),
+        scan:async f=>{ const hit = await withTimeout(scanInvoiceDI(f), 60000, "Reading the invoice"); saveKnownInvoices(store, new Map([...known, [f.name.slice(0,10), hit]])); return hit; },
+        onProgress:(n,t)=>setInvoiceSearch(p=>({...p, busy:`Reading invoices from Drive (${n} of up to ${t})…`})),
+        // Shown on its DI straight away: nothing read is lost if the rest is slow or the screen is closed.
+        onAttach:a=>setItems(prev=>prev.map(x=>x.id===a.itemId && !x.invoiceFile && x.orderType==="party"
+          ? {...x, invoiceFile:a.file, partyName:a.partyName||x.partyName, invoiceFileDiCheck:{status:"ok", msg:"Invoice found in Drive, matched by DI ✓"}} : x)) });
+      setInvoiceSearch({busy:"", missing:r.missing, failures:r.failures});
+    } catch(e) { setInvoiceSearch({busy:"", missing:list.map(x=>x.file._gr.di), failures:[{name:"Drive", error:e.message||String(e)}]}); }
+  };
+  useEffect(() => {
+    if(scanningNow || saving || invoiceSearch.busy) return;
+    const fresh = needDriveInvoice.filter(x=>!invoiceTriedRef.current.has(x.id));
+    if(fresh.length) searchPartyInvoices(fresh);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items, scanningNow, saving, invoiceSearch.busy]);
 
   useEffect(() => {
     if(scanningNow || items.length===0 || groupsBuilt) return;
@@ -5662,6 +5719,33 @@ Rules:
           onChange={e=>{if(e.target.files?.length)addFiles(e.target.files);e.target.value="";}} />
       </div>
 
+      {/* GRs in the daily Drive folders that have no trip yet */}
+      {!grInboxOpen
+        ? <button onClick={()=>setGrInboxOpen(true)} disabled={saving}
+            style={{background:C.teal,border:"none",borderRadius:12,color:"#fff",fontWeight:800,fontSize:14,padding:"13px",cursor:"pointer"}}>
+            📥 Unprocessed GRs from Drive
+          </button>
+        : <GrInbox C={C} trips={trips} queuedDis={grQueuedDis}
+            listFiles={listGrFiles}
+            download={driveDownload} findTripDis={DB.findTripDis}
+            onListed={files=>{grFilesRef.current=files;}} onAdd={addFiles} />}
+      {invoiceSearch.busy && <div style={{color:C.blue,fontSize:12.5,fontWeight:700}}>🔎 {invoiceSearch.busy}</div>}
+      {!invoiceSearch.busy && !scanningNow && (()=>{
+        const still = needDriveInvoice.filter(x=>invoiceTriedRef.current.has(x.id));
+        if(still.length===0) return null;
+        return (
+          <div style={{background:"#fef3c7",border:"1px solid #f59e0b",borderRadius:10,padding:"10px 14px",fontSize:12,color:"#92400e"}}>
+            <b>Party invoice not found in Drive for DI {still.map(x=>x.file._gr.di).join(", ")}.</b> Attach it on the DI below, or save it to the Drive folder and search again.
+            {invoiceSearch.failures.map((f,i)=><div key={i}>{f.name}: {f.error}</div>)}
+            <button disabled={saving} onClick={async()=>{
+                try { grFilesRef.current=await listGrFiles(); }
+                catch(e) { setInvoiceSearch({busy:"", missing:[], failures:[{name:"Drive", error:e.message}]}); return; }
+                searchPartyInvoices(still);
+              }} style={{display:"block",marginTop:6,background:"none",border:"1px solid #b45309",borderRadius:8,color:"#92400e",fontWeight:700,padding:"6px 12px",cursor:"pointer"}}>Search Drive again</button>
+          </div>
+        );
+      })()}
+
       {/* Scanning progress */}
       {scanningCount>0&&(
         <div style={{background:C.blue+"11",border:`1px solid ${C.blue}33`,
@@ -6025,7 +6109,7 @@ Rules:
                             </div>
                             <div style={{flex:1}}>
                               <div style={{fontSize:10,color:C.muted,fontWeight:700,marginBottom:3}}>
-                                INVOICE {item.invoiceFile?<span style={{color:C.green}}>✓</span>:<span style={{color:C.red}}>* required — drop it with the DIs, or upload here</span>}
+                                INVOICE {item.invoiceFile?<span style={{color:C.green}}>✓</span>:(invoiceSearch.busy && item.file?._gr)?<span style={{color:C.blue}}>🔎 looking in Drive… please wait</span>:<span style={{color:C.red}}>* required — drop it with the DIs, or upload here</span>}
                               </div>
                               <label style={{display:"flex",alignItems:"center",gap:6,background:item.invoiceFile?C.green+"11":C.bg,
                                 border:`1.5px solid ${item.invoiceFile?C.green:C.border}`,borderRadius:8,
@@ -7054,6 +7138,23 @@ function MergeDISheet({ conflict, onMerge, onSeparate, onCancel, isOwner=false }
 // Root folder ID — your M Yantra Drive folder
 const GDRIVE_ROOT_ID = "1xa6W-u-Q91u5QDS_AFPhrXzmwdjc2QEf";
 
+// Calls the Drive function; any failure is thrown with its message.
+async function driveCall(body) {
+  const res = await fetch("/.netlify/functions/proxy-drive", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+  const data = await res.json();
+  if(!res.ok || data.error) throw new Error(data.error || `Drive answered ${res.status}`);
+  return data;
+}
+async function driveDownload(item) {
+  const type = item.mimeType || "application/octet-stream";
+  const data = await driveCall({ action:"download", fileId:item.id, fileName:item.name, mimeType:item.mimeType });
+  const bytes = Uint8Array.from(atob(data.base64), c=>c.charCodeAt(0));
+  return new File([bytes], item.name, { type });
+}
+
+// Every file of the daily GR folders inside the "Add Trip" Drive folder.
+const listGrFiles = () => allInboxPages(page => driveCall({ action:"grInbox", folderId:getDriveRoot("trips", GDRIVE_ROOT_ID), page }));
+
 // Opens a full folder-browser modal. User navigates folders, clicks a file to import.
 // multi mode (opts.multi): tick several files, or take every PDF/image in the folder, then opts.onFiles(files) gets them all.
 function openGoogleDrivePicker(onFile, driveKey, opts={}) {
@@ -7106,20 +7207,7 @@ function openGoogleDrivePicker(onFile, driveKey, opts={}) {
     const selected = new Map();          // multi mode: file id -> item (kept while you move between folders)
     let currentItems = [];
     let importing = false;
-    const downloadItem = async (item) => {
-      const res = await fetch("/.netlify/functions/proxy-drive", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "download", fileId: item.id, fileName: item.name, mimeType: item.mimeType }),
-      });
-      const data = await res.json();
-      if(data.error) throw new Error(data.error);
-      const byteStr = atob(data.base64);
-      const ab = new ArrayBuffer(byteStr.length);
-      const ia = new Uint8Array(ab);
-      for(let i=0;i<byteStr.length;i++) ia[i]=byteStr.charCodeAt(i);
-      return new File([new Blob([ab], {type: item.mimeType||"application/octet-stream"})], item.name, {type: item.mimeType||"application/octet-stream"});
-    };
+    const downloadItem = driveDownload;
     const refreshMulti = () => {
       if(!multi) return;
       importBtn.textContent = `Import ${selected.size} file${selected.size===1?"":"s"}`;
@@ -18366,6 +18454,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
   useEffect(()=>{ if(dieselRequestsReady && drReadyMs.current==null) drReadyMs.current = Date.now()-drOpenAt.current; },[dieselRequestsReady]);
   const [drAmount,       setDrAmount]       = useState("");
   const [drDieselAmt,    setDrDieselAmt]    = useState(""); // diesel component
+  const [drMaterial,    setDrMaterial]    = useState(""); // "" = cement, "murum"
   const [drFullTank,    setDrFullTank]    = useState(false); // full tank: no amount now, entered when confirmed
   const [drCashAmt,      setDrCashAmt]      = useState(""); // cash component
   const [drPumpId,       setDrPumpId]       = useState("");
@@ -20241,13 +20330,13 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
           { const _ve = validateCreate({ truck: drTruckNo, mode: _mode, diesel: drDieselAmt, cash: drCashAmt, pumpId: drPumpId }); if (_ve) { _stop(_ve); return; } }
           // A confirmed request (diesel already issued, no LR yet) blocks a new one for this vehicle.
           // One vehicle, one request at a time: a confirmed request, or an open one, blocks a new request.
-          const _blk = createBlock(dieselRequests, drTruckNo);
+          const _blk = createBlock(dieselRequests, drTruckNo, drMaterial);
           if (_blk) { _stop(_blk.kind==="confirmed" ? `Blocked: confirmed Indent #${_blk.indentNo} exists for ${drTruckNo.trim().toUpperCase()}` : `Blocked: open Indent #${_blk.indentNo} exists for ${drTruckNo.trim().toUpperCase()}`, `${_blk.message}\n\n(Existing ${_blk.kind} request: Indent #${_blk.indentNo} · ${drTruckNo.trim().toUpperCase()})`); return; }
           if (_drInFlight) { _dg.blocked("Second tap while the first save was still running"); return; }            // second click while the first is still saving
           _drInFlight = true; setDrBusy(true);
           try {
           const pin = genUniquePinForTruck(drTruckNo);
-          const _sig = [drTruckNo.trim().toUpperCase(), dieselComp, cashComp, drPumpId, drFullTank ? "FT" : ""].join("|");
+          const _sig = [drTruckNo.trim().toUpperCase(), dieselComp, cashComp, drPumpId, drFullTank ? "FT" : "", drMaterial].join("|");
           if (!_drFormId || _drFormSig !== _sig) { _drFormId = uid(); _drFormSig = _sig; }   // edited form = new form
           const formId = _drFormId;
           const buildRecord = (indentNo) => ({
@@ -20258,6 +20347,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
             dieselAmount: dieselComp,
             cashAmount:   cashComp,
             ...(drFullTank ? { fullTank: true } : {}),
+            ...(drMaterial==="murum" ? { material: "murum" } : {}),
             date:today(), pin, status:"open",
             requestedBy: user.username,
             createdBy:user.username, createdAt:nowTs(),
@@ -20288,7 +20378,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
           }
           log("DIESEL REQUEST",`Indent #${req.indentNo} · ${req.truckNo} · ${drFullTank ? "FULL TANK" : "₹"+req.amount} (⛽${drFullTank ? "full" : "₹"+dieselComp} 💵₹${cashComp})`);
           setDrPinDisplay(pin); setDrLastIndentNo(req.indentNo); setDrLastReq(req);
-          setDrTruckNo(""); setDrAmount(""); setDrDieselAmt(""); setDrCashAmt(""); setDrPumpId(""); setDrFullTank(false);
+          setDrTruckNo(""); setDrAmount(""); setDrDieselAmt(""); setDrCashAmt(""); setDrPumpId(""); setDrFullTank(false); setDrMaterial("");
           } catch(_e) { _dg.failed("Error in the app: "+(_e&&_e.message||_e)); throw _e; }
           finally { _drInFlight = false; setDrBusy(false); }
         };
@@ -20319,6 +20409,16 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
               <div style={{background:C.card,borderRadius:12,padding:"14px 16px",
                 display:"flex",flexDirection:"column",gap:10}}>
                 <div style={{color:C.teal,fontWeight:700,fontSize:13}}>+ New Diesel Request</div>
+                {/* Material: murum fills are charged to the vehicle owner in the Murum module and never attach to a cement trip */}
+                {canFeature("murum") && (
+                  <div style={{display:"flex",gap:8}} data-testid="diesel-material">
+                    {[["","🏗️ Cement"],["murum","⛏️ Murum"]].map(([v,l])=>(
+                      <button key={v||"cement"} type="button" onClick={()=>setDrMaterial(v)}
+                        style={{flex:1,padding:"9px 6px",borderRadius:10,fontWeight:800,fontSize:13,cursor:"pointer",
+                          border:`2px solid ${drMaterial===v?C.teal:C.border}`,background:drMaterial===v?C.teal+"22":"transparent",color:drMaterial===v?C.teal:C.muted}}>{l}</button>
+                    ))}
+                  </div>
+                )}
                 {/* Truck — search-as-you-type with suggestions */}
                 <TruckSearch
                   value={drTruckNo}
@@ -20462,7 +20562,7 @@ function DieselMod({trips, setTrips, vehicles, setVehicles, employees, indents, 
                   // the real sequence. This flag comes from useDB's own ready signal
                   // (same one already used elsewhere in this file for an identical race).
                   // A confirmed request for this vehicle blocks a new one — shown up front so no click is wasted.
-                  const _blocked = _truck ? createBlock(dieselRequests, drTruckNo) : null;
+                  const _blocked = _truck ? createBlock(dieselRequests, drTruckNo, drMaterial) : null;
                   const _ready   = _truck && _diesel && _cash && _pump && dieselRequestsReady && !_blocked;
                   const checks = [
                     {ok:_truck,  msg:"Truck number (min 6 chars)"},

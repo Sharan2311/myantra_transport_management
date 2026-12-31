@@ -1,5 +1,6 @@
 import React from "react";
 import { isClosedNoLoan } from "./diesel_loan.js";
+import { isMurumDiesel } from "./diesel_material.js";
 import { fullTankPending, FULL_TANK_LABEL } from "./diesel_full_tank.js";
 
 // One diesel request card, used by every Diesel sub-tab, so a request shows the same facts wherever it is seen.
@@ -13,13 +14,15 @@ export function DieselReqCard({ r, pump, C, fmt, receiptLabel, hasBill, pumpOwed
   const statusColor = r.status === "attached" ? (r.confirmedAmount != null ? C.green : "#d97706") : r.status === "confirmed" ? C.teal : r.status === "reconciled" ? C.purple : C.orange;
   const dslChg = r.originalDieselAmount != null && r.originalDieselAmount !== r.dieselAmount;
   const cshChg = r.originalCashAmount != null && r.originalCashAmount !== r.cashAmount;
-  const unattached = r.status === "confirmed" && !r.lrNo && !r.tripId;
+  const murum = isMurumDiesel(r);
+  // a murum fill never waits for an LR: the Murum module charges the owner, so the cement "not attached" warning does not apply
+  const unattached = !murum && r.status === "confirmed" && !r.lrNo && !r.tripId;
   const small = { fontSize: 11, marginTop: 3 };
   return (
     <div style={{ background: C.card, borderRadius: 12, padding: "12px 14px", borderLeft: `3px solid ${statusColor}`, border: `1px solid ${C.border}`, display: "flex", flexDirection: "column", gap: 0 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
         <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ fontWeight: 800, fontSize: 14 }}><span style={{ color: C.orange }}>#{r.indentNo}</span>{" · "}{r.truckNo}</div>
+          <div style={{ fontWeight: 800, fontSize: 14 }}><span style={{ color: C.orange }}>#{r.indentNo}</span>{" · "}{r.truckNo}{murum && <span style={{ marginLeft: 6, background: C.teal + "22", color: C.teal, borderRadius: 6, padding: "1px 6px", fontSize: 11, fontWeight: 800 }}>⛏️ Murum</span>}</div>
           <div style={{ color: C.muted, fontSize: 12, marginTop: 2 }}>
             {r.date}{pump ? " · " + pump.name : ""}
             {(r.requestedBy || r.createdBy) && <span>{" · "}By: <b style={{ color: C.text }}>{r.requestedBy || r.createdBy}</b></span>}
